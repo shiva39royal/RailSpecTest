@@ -31,7 +31,43 @@ def clean_ocr_token(raw):
         return ""
     s = re.sub(r'^[\[\(\{\|\\/\"\'`_=~,;.-]+', '', raw)
     s = re.sub(r'[\]\)\}\|\\/\"\'`_=~,;.-]+$', '', s)
-    return s.strip()
+    s = s.strip()
+    if not s:
+        return ""
+    up = s.upper()
+    if re.match(r'^\$[0-9OQ]{1,4}[A-Z]?$', up):
+        up = 'S' + up[1:]
+    if '/' in up:
+        parts = []
+        raw_parts = up.split('/')
+        for idx_p, p in enumerate(raw_parts):
+            if re.match(r'^\$[0-9OQ]{1,4}[A-Z]?$', p):
+                p = 'S' + p[1:]
+            if re.match(r'^1D[0-9OQ]{1,3}[A-Z]?$', p):
+                p = 'ID' + p[2:]
+            if idx_p == 1 and re.match(r'^[1-9]\d{1,2}0$', p) and re.match(r'^(?:[SD]?\d{1,3}|ID\d{1,3})$', raw_parts[0]):
+                p = p[:-1] + 'D'
+            m_p = re.match(r'^(SH|GS|IB|ID|S|C|D)([0-9OQ]{1,4}[A-Z]?)$', p)
+            if m_p and re.search(r'[0-9]', m_p.group(2)):
+                p = f"{m_p.group(1)}{m_p.group(2).replace('O', '0').replace('Q', '0')}"
+            parts.append(p)
+        up = '/'.join(parts)
+    if re.match(r'^1D[0-9OQ]{1,3}[A-Z]?$', up):
+        up = 'ID' + up[2:]
+    m_trail_id = re.match(r'^([1-9]\d{1,2})1D$', up)
+    if m_trail_id:
+        return f"{m_trail_id.group(1)} ID"
+    m_stc = re.match(r'^S([0-9OQ]{1,2}[A-C]{0,2}T)$', up)
+    if m_stc:
+        return f"5{m_stc.group(1).replace('O', '0').replace('Q', '0')}"
+    m_sig = re.match(r'^(SH|GS|IB|ID|S|C|D|P)([0-9OQ]{1,4}[A-Z]?)$', up)
+    if m_sig and re.search(r'[0-9]', m_sig.group(2)):
+        body = m_sig.group(2).replace('O', '0').replace('Q', '0')
+        return f"{m_sig.group(1)}{body}"
+    m_tc = re.match(r'^([HC]?)([0-9OQ]{1,3}[A-C]{0,2}T)$', up)
+    if m_tc and re.search(r'[0-9]', m_tc.group(2)):
+        return f"{m_tc.group(1)}{m_tc.group(2).replace('O', '0').replace('Q', '0')}"
+    return up if up != s.upper() else s
 
 def is_toc_document(doc):
     """Detect if the PDF is an explicit Table of Control / Station Configuration testing document (NOT a station layout drawing)."""
@@ -505,6 +541,49 @@ def process_pdf(pdf_path, page_num=1):
     toc_meta = extract_toc_metadata(doc) if is_toc else {}
     toc_tables = extract_toc_tables(doc) if is_toc else {}
 
+    # Normalize portrait railway strips (e.g. 1134x4414) BEFORE extracting native words & drawings
+    # so native words, vector drawings, and tiled OCR all share the upright landscape coordinate frame.
+    is_rot = False
+    rot_page_rect = page_rect
+    if not is_toc and page_h > page_w * 1.3:
+        best_rot = 0
+        best_score = -1
+        for rot in (90, 270, 0):
+            page.set_rotation(rot)
+            r_rect = page.rect
+            # Crop central 55% panoramic band (contains station banners, line labels, RFID/Signal text) at crisp resolution
+            test_clip = pymupdf.Rect(r_rect.width * 0.2, 0.0, r_rect.width * 0.8, r_rect.height)
+            preview_scale = min(2.0, 2400.0 / max(test_clip.width, test_clip.height, 1.0))
+            pix = page.get_pixmap(clip=test_clip, matrix=pymupdf.Matrix(preview_scale, preview_scale))
+            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            ocr_d = pytesseract.image_to_data(img, config='--psm 11', output_type=pytesseract.Output.DICT)
+            score = 0
+            words_up = []
+            for wi, wtxt in enumerate(ocr_d['text']):
+                w_clean = wtxt.strip().upper()
+                w_conf = int(ocr_d['conf'][wi])
+                if not w_clean or w_conf < 45:
+                    continue
+                if re.match(r'^[A-Z]{3,}$', w_clean):
+                    score += 3 if w_conf >= 65 else 1
+                words_up.append(w_clean)
+            joined_up = ' '.join(words_up)
+            for kw in ['STATION', 'SIGNAL', 'RFID', 'NOMINAL', 'REVERSE', 'MAIN', 'LOOP', 'LINE', 'BUILDING', 'COLLISION', 'AVOIDANCE', 'SYSTEM', 'COMMUNICATIONS', 'KAVACH', 'GATE', 'CROSSING', 'TURNOUT', 'TRACK', 'BERTH', 'PLATFORM', 'UP', 'DOWN', 'TIN']:
+                if kw in joined_up:
+                    score += 18
+            score += len(re.findall(r'R-?\d{2,4}', joined_up)) * 5
+            score += len(re.findall(r'\b(?:S|SH|ID|D)\d{1,3}[A-Z]?\b', joined_up)) * 4
+            score += len(re.findall(r'\bN-?\d{1,3}\b', joined_up)) * 3
+            if score > best_score:
+                best_score = score
+                best_rot = rot
+        page.set_rotation(best_rot)
+        rot_page_rect = page.rect
+        page_rect = rot_page_rect
+        page_w = page_rect.width
+        page_h = page_rect.height
+        is_rot = best_rot in (90, 270)
+
     # Check for native vector drawings to find tight ink bounding box
     drawings = page.get_drawings()
     vector_path_count = len(drawings)
@@ -537,9 +616,9 @@ def process_pdf(pdf_path, page_num=1):
     text_annotations = []
     entities = []
     seq = 1
+    seen_ocr_pts = []
 
-    # If native words are plentiful (> 30 non-trivial words), use native text
-    if len(non_trivial_native) >= 30:
+    if native_words:
         for w in native_words:
             word = w[4].strip()
             if not word:
@@ -565,48 +644,27 @@ def process_pdf(pdf_path, page_num=1):
                 "text": word,
                 "height": max(1.0, h_pt)
             })
+            seen_ocr_pts.append((x_pt, y_pt, clean_ocr_token(word) or word))
             seq += 1
-    else:
-        # OCR needed
-        # Auto-detect optimal orientation: test 0, 90, 270 rotations
-        rot_candidates = [0]
-        if page_h > page_w * 1.3 or clip_h > clip_w * 1.3:
-            rot_candidates = [0, 90, 270]
 
-        best_rot = 0
-        best_score = -1
+    # Hybrid CAD PDFs (native font RFIDs/notes + SHX-outlined signal/point/TC labels) must also run high-DPI tiled OCR.
+    native_tokens = [w[4].strip().upper() for w in native_words]
+    native_has_rfids = sum(1 for t in native_tokens if re.match(r'^R[-–]?\d{2,4}(?:[-/]?[A-Z0-9]+)?$', t)) >= 5
+    native_has_points = sum(1 for t in native_tokens if re.match(r'^(?:P[-]?\d+[A-Z]?|PT[-]?\d+[A-Z]?)$', t)) >= 2
+    native_has_tcs = sum(1 for t in native_tokens if re.match(r'^(?:\d+[A-Z]{0,2}T|C\d+T|\d+AC)$', t)) >= 2
+    native_has_sigs = sum(1 for t in native_tokens if re.match(r'^(?:S|SH|ID|D)\d+[A-Z]?$', t)) >= 4
+    needs_tiled_ocr = len(non_trivial_native) < 30 or (vector_path_count > 100 and not (native_has_points and native_has_tcs and native_has_sigs))
 
-        for rot in rot_candidates:
-            page.set_rotation(rot)
-            # Low DPI preview for fast score
-            pix = page.get_pixmap(clip=None if rot in (90, 270) else clip_rect, dpi=120)
-            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            txt = pytesseract.image_to_string(img)
-            score = 0
-            for kw in ['STATION', 'SIGNAL', 'RFID', 'NOMINAL', 'REVERSE', 'MAIN', 'LOOP', 'LINE', 'BUILDING', 'UP', 'DOWN', 'TIN', 'GATE', 'CROSSING', 'TURNOUT', 'TRACK', 'BERTH', 'PLATFORM']:
-                if kw in txt.upper():
-                    score += 5
-            score += len(re.findall(r'R-?\d{2,4}', txt)) * 4
-            score += len(re.findall(r'S-?\d{1,3}', txt)) * 4
-            score += len(re.findall(r'N-?\d{1,3}', txt)) * 3
-            if score > best_score:
-                best_score = score
-                best_rot = rot
-
-        # Render at high DPI with best rotation
-        page.set_rotation(best_rot)
-        rot_page_rect = page.rect
-        is_rot = best_rot in (90, 270)
-
-        # Build OCR tile list: for wide strip layouts (like railway SIP/RFID plans),
-        # tile horizontally into overlapping ~550-650 DPI crops with --psm 11 so tiny 3pt SHX text
-        # is 25-35px tall and never misread (e.g. N-46 vs P-46, or random noise as '7').
+    if needs_tiled_ocr:
+        # Build OCR tile list: for wide strip layouts (including rotated tall strips),
+        # tile horizontally into overlapping crisp crops with --psm 11 so tiny 3pt text
+        # is 25-35px tall and never misread.
         ocr_tiles = []
-        if not is_rot and (clip_h < 350 or clip_w > clip_h * 2.2):
-            num_tiles = max(4, min(6, int(round(clip_w / max(clip_h * 1.1, 120.0)))))
+        if clip_h < 350 or clip_w > clip_h * 2.2:
+            num_tiles = max(4, min(7, int(round(clip_w / max(clip_h * 1.0, 120.0)))))
             tile_w = clip_w / num_tiles
             overlap = tile_w * 0.12
-            target_scale = min(8.0, max(5.0, 2200.0 / max(clip_h, 1.0)))
+            target_scale = min(6.0, min(3600.0 / max(tile_w, 1.0), max(2.8, 1600.0 / max(clip_h, 1.0))))
             for ti in range(num_tiles):
                 tx0 = max(clip_rect.x0, clip_rect.x0 + ti * tile_w - (overlap if ti > 0 else 0.0))
                 tx1 = min(clip_rect.x1, clip_rect.x0 + (ti + 1) * tile_w + (overlap if ti < num_tiles - 1 else 0.0))
@@ -614,12 +672,12 @@ def process_pdf(pdf_path, page_num=1):
                 ocr_tiles.append((t_rect, target_scale, '--psm 11'))
         else:
             dpi = 200 if (rot_page_rect.width > 4000 or rot_page_rect.height > 4000) else 250
-            ocr_tiles.append((None if is_rot else clip_rect, dpi / 72.0, ''))
+            ocr_tiles.append((clip_rect, dpi / 72.0, ''))
 
-        seen_ocr_pts = []
+        seen_ocr_pts = seen_ocr_pts if 'seen_ocr_pts' in locals() else []
         for tile_rect, tile_scale, tess_cfg in ocr_tiles:
             if tile_rect is None:
-                pix = page.get_pixmap(matrix=pytesseract and pymupdf.Matrix(tile_scale, tile_scale))
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(tile_scale, tile_scale))
                 t_x0, t_y0 = 0.0, 0.0
                 t_w, t_h = rot_page_rect.width, rot_page_rect.height
             else:
@@ -643,22 +701,30 @@ def process_pdf(pdf_path, page_num=1):
                 if not clean_word:
                     continue
 
-                # Strict noise filter: reject low-confidence tokens and low-conf bare 1-2 digit specks
-                if conf < 20:
-                    continue
-                if re.match(r'^\d{1,2}$', clean_word) and conf < 30:
-                    continue
-
                 px, py, pw, ph = ocr_data['left'][i], ocr_data['top'][i], ocr_data['width'][i], ocr_data['height'][i]
 
-                if is_rot:
-                    pt_x = (px + pw / 2) / scale_x
-                    pt_y = rot_page_rect.height - (py + ph / 2) / scale_y
-                    pt_h = ph / scale_y
-                else:
-                    pt_x = t_x0 + (px + pw / 2) / scale_x
-                    pt_y = page_h - (t_y0 + (py + ph / 2) / scale_y)
-                    pt_h = ph / scale_y
+                pt_x = t_x0 + (px + pw / 2) / scale_x
+                pt_y = page_h - (t_y0 + (py + ph / 2) / scale_y)
+                pt_h = ph / scale_y
+
+                # Strict noise filter: reject low-confidence tokens and tiny 1-2 digit specks
+                if conf < 20:
+                    continue
+                if re.match(r'^\d{1,2}$', clean_word) and conf < (32 if pt_h >= 2.5 else 48):
+                    continue
+                if re.match(r'^(?:C\d|\d{1,3}A)$', clean_word, re.IGNORECASE) and conf < 45:
+                    continue
+
+                # Skip redundant/corrupted OCR RFID tokens when native font already encodes RFIDs nearby
+                is_ocr_rfid = bool(re.match(r'^R[-–]?\d{2,4}(?:[-/]?[A-Z0-9]+)?$', clean_word, re.IGNORECASE))
+                if is_ocr_rfid and native_has_rfids:
+                    if any(
+                        re.match(r'^R[-–]?\d+', st, re.IGNORECASE)
+                        and abs(sx - pt_x) < 18.0
+                        and abs(sy - pt_y) < 18.0
+                        for (sx, sy, st) in seen_ocr_pts
+                    ):
+                        continue
 
                 # Deduplicate words across overlapping horizontal tiles
                 dup = False
@@ -694,6 +760,7 @@ def process_pdf(pdf_path, page_num=1):
     # Extract vector geometry entities from drawings if present
     circles = []
     lines = []
+    dash_frags = []
     for d in drawings:
         r = d.get('rect')
         items = d.get('items') or []
@@ -710,8 +777,19 @@ def process_pdf(pdf_path, page_num=1):
 
         has_curves = any(it[0] == 'c' for it in items)
         line_items = [it for it in items if it[0] == 'l']
+        is_poly_circle = 6 <= len(line_items) <= 12
+        if not has_curves and not is_poly_circle and len(line_items) > 12 and 0.8 <= rad <= 40.0 and abs(w - h) <= max(1.8, rad * 0.25):
+            # AutoCAD PDFs often export CIRCLE entities as 16..64-segment closed polyline rings
+            radial_ok = 0
+            for it in line_items:
+                p = it[1]
+                d_rad = ((p.x - cx) ** 2 + ((page_h - p.y) - cy) ** 2) ** 0.5
+                if 0.72 * rad <= d_rad <= 1.28 * rad:
+                    radial_ok += 1
+            if radial_ok >= len(line_items) * 0.85:
+                is_poly_circle = True
 
-        if 0.8 <= rad <= 40.0 and abs(w - h) < max(3.0, rad * 0.45) and (has_curves or 7 <= len(line_items) <= 12):
+        if 0.8 <= rad <= 40.0 and abs(w - h) < max(3.0, rad * 0.45) and (has_curves or is_poly_circle):
             cid = f"circle_{len(circles)+1}"
             circles.append({
                 "id": cid,
@@ -729,28 +807,30 @@ def process_pdf(pdf_path, page_num=1):
                 "center": {"x": round(cx, 2), "y": round(cy, 2)},
                 "radius": round(rad, 2)
             })
-        elif len(line_items) == 2 and not has_curves and 2.0 <= w <= 18.0 and 2.0 <= h <= 18.0:
-            # 2-segment L-corner (e.g. quarter-circle shunt dome corner)
-            p1, p2 = line_items[0][1], line_items[0][2]
-            p3 = line_items[1][2]
-            pid = f"poly_{len(entities)+1}"
-            entities.append({
-                "id": pid,
-                "type": "LWPOLYLINE",
-                "layer": "PDF_VECTOR",
-                "color": color,
-                "points": [
-                    {"x": round(p1.x, 2), "y": round(page_h - p1.y, 2)},
-                    {"x": round(p2.x, 2), "y": round(page_h - p2.y, 2)},
-                    {"x": round(p3.x, 2), "y": round(page_h - p3.y, 2)},
-                ]
-            })
+        else:
+            if 0.4 <= max(w, h) <= 10.0 and min(w, h) <= 5.0 and len(items) >= 2:
+                dash_frags.append((r.x0, page_h - r.y1, r.x1, page_h - r.y0, cx, cy, color))
+            if len(line_items) == 2 and not has_curves and 2.0 <= w <= 18.0 and 2.0 <= h <= 18.0:
+                p1, p2 = line_items[0][1], line_items[0][2]
+                p3 = line_items[1][2]
+                pid = f"poly_{len(entities)+1}"
+                entities.append({
+                    "id": pid,
+                    "type": "LWPOLYLINE",
+                    "layer": "PDF_VECTOR",
+                    "color": color,
+                    "points": [
+                        {"x": round(p1.x, 2), "y": round(page_h - p1.y, 2)},
+                        {"x": round(p2.x, 2), "y": round(page_h - p2.y, 2)},
+                        {"x": round(p3.x, 2), "y": round(page_h - p3.y, 2)},
+                    ]
+                })
 
         # Always extract individual line segments (including short/diagonal signal aspect strokes)
         for it in line_items:
             p1, p2 = it[1], it[2]
             seg_len = ((p2.x - p1.x) ** 2 + (p2.y - p1.y) ** 2) ** 0.5
-            if seg_len >= 0.4:
+            if seg_len >= 0.25:
                 x1, y1 = round(p1.x, 2), round(page_h - p1.y, 2)
                 x2, y2 = round(p2.x, 2), round(page_h - p2.y, 2)
                 lid = f"line_{len(lines)+1}"
@@ -771,6 +851,94 @@ def process_pdf(pdf_path, page_num=1):
                     "points": [{"x": x1, "y": y1}, {"x": x2, "y": y2}],
                     "start": {"x": x1, "y": y1},
                     "end": {"x": x2, "y": y2}
+                })
+
+    # Reconstruct dashed/dotted circles (adjacent-station signals) dynamically using cKDTree
+    if dash_frags:
+        solid_rads = sorted([c["r"] for c in circles if 1.2 <= c["r"] <= 15.0])
+        min_rad = solid_rads[0] * 0.7 if solid_rads else 1.5
+        max_rad = solid_rads[-1] * 1.4 if solid_rads else 10.0
+        med_rad = solid_rads[int(len(solid_rads) * 0.75)] if solid_rads else 3.5
+        dash_tol = max(1.6, min(3.2, med_rad * 0.65))
+        n_frags = len(dash_frags)
+        used_dash = [False] * n_frags
+        frag_tree = None
+        search_r = dash_tol * 4.5 + max_rad * 0.8
+        try:
+            from scipy.spatial import cKDTree  # type: ignore[import-not-found]
+            frag_tree = cKDTree([(f[4], f[5]) for f in dash_frags])
+        except Exception:
+            frag_tree = None
+
+        for i in range(n_frags):
+            if used_dash[i]:
+                continue
+            used_dash[i] = True
+            q = [i]
+            comp = [dash_frags[i]]
+            while q:
+                cur = dash_frags[q.pop(0)]
+                cand_idxs = (
+                    frag_tree.query_ball_point((cur[4], cur[5]), search_r)
+                    if frag_tree is not None
+                    else range(n_frags)
+                )
+                for j in cand_idxs:
+                    if used_dash[j]:
+                        continue
+                    nxt = dash_frags[j]
+                    gap_x = max(0.0, cur[0] - nxt[2], nxt[0] - cur[2])
+                    gap_y = max(0.0, cur[1] - nxt[3], nxt[1] - cur[3])
+                    if gap_x <= dash_tol and gap_y <= dash_tol:
+                        used_dash[j] = True
+                        q.append(j)
+                        comp.append(nxt)
+            if len(comp) < 4:
+                continue
+            bx0 = min(f[0] for f in comp)
+            by0 = min(f[1] for f in comp)
+            bx1 = max(f[2] for f in comp)
+            by1 = max(f[3] for f in comp)
+            bw, bh = bx1 - bx0, by1 - by0
+            if bw < 2.0 or bh < 2.0 or max(bw, bh) > max_rad * 16.0:
+                continue
+            k = max(1, min(6, int(round(bw / max(bh, 1.0))) if bw > bh * 1.45 else (int(round(bh / max(bw, 1.0))) if bh > bw * 1.45 else 1)))
+            horiz_chain = bw >= bh
+            cell_w = bw / k if horiz_chain else bw
+            cell_h = bh if horiz_chain else bh / k
+            if min(cell_w, cell_h) / max(cell_w, cell_h, 0.01) < 0.65:
+                continue
+            c_rad = (cell_w + cell_h) / 4.0
+            if not (min_rad <= c_rad <= max_rad):
+                continue
+            for ci in range(k):
+                sub_x0 = bx0 + ci * cell_w if horiz_chain else bx0
+                sub_y0 = by0 if horiz_chain else by0 + ci * cell_h
+                sub_cx = round(sub_x0 + cell_w / 2.0, 2)
+                sub_cy = round(sub_y0 + cell_h / 2.0, 2)
+                sub_frags = [f for f in comp if (sub_x0 - dash_tol * 0.5 <= f[4] <= sub_x0 + cell_w + dash_tol * 0.5) and (sub_y0 - dash_tol * 0.5 <= f[5] <= sub_y0 + cell_h + dash_tol * 0.5)]
+                if len(sub_frags) < 4:
+                    continue
+                if any(abs(c["x"] - sub_cx) < c_rad * 0.5 and abs(c["y"] - sub_cy) < c_rad * 0.5 for c in circles):
+                    continue
+                cid = f"circle_{len(circles)+1}"
+                circles.append({
+                    "id": cid,
+                    "x": sub_cx,
+                    "y": sub_cy,
+                    "r": round(c_rad, 2),
+                    "layer": "PDF_VECTOR",
+                    "color": comp[0][6],
+                    "blockSource": "DOTED_PDF_SIGNAL",
+                })
+                entities.append({
+                    "id": cid,
+                    "type": "CIRCLE",
+                    "layer": "PDF_VECTOR",
+                    "color": comp[0][6],
+                    "center": {"x": sub_cx, "y": sub_cy},
+                    "radius": round(c_rad, 2),
+                    "blockSource": "DOTED_PDF_SIGNAL",
                 })
 
     output_w = rot_page_rect.width if ('is_rot' in locals() and is_rot) else page_w
@@ -979,6 +1147,8 @@ def get_pdf_metadata(pdf_path, page_num=1):
         c_code = raw_code.strip().upper() if raw_code else ""
         c_up = c_name.upper()
         if not c_name or len(c_name) < 3 or len(c_name) > 32:
+            return
+        if c_up in {"JN", "JN.", "JUNCTION", "SC", "STN", "CODE"}:
             return
         if c_code in {"TCAS", "RFID", "KAV", "TIN", "SIP", "TOC"}:
             return

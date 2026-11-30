@@ -262,13 +262,18 @@ export default function App() {
         drawingFilesRef.current.set(drawing.id, sourceFile);
       }
       setProject((prev) => {
-        const isFirstOrPrimary = prev.drawings.length === 0 || drawing.role === 'primary_layout';
+        const isCompanionRole =
+          drawing.role === 'sip_toc' ||
+          drawing.role === 'gradient_plan' ||
+          drawing.role === 'ohe_layout' ||
+          drawing.role === 'adjacent_kavach';
+        const isFirstOrPrimary = prev.drawings.length === 0 || !isCompanionRole;
         return {
           ...prev,
           updatedAt: new Date().toISOString(),
           name: isFirstOrPrimary ? drawing.fileName.replace(/\.[^.]+$/, '') : prev.name,
           drawings: [...prev.drawings, drawing],
-          activeDrawingId: drawing.role === 'primary_layout' ? drawing.id : prev.activeDrawingId || drawing.id,
+          activeDrawingId: !isCompanionRole ? drawing.id : prev.activeDrawingId || drawing.id,
           activePageNumber: 1,
           ...(isFirstOrPrimary ? { metadata: createEmptyMetadata(), extractionStatus: 'idle' as const } : {}),
         };

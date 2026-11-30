@@ -99,6 +99,7 @@ export interface CadDocumentData {
     y: number;
     layer: string;
     height?: number;
+    confidence?: number;
   }>;
   blockNames: string[];
   totalEntityCount: number;
@@ -191,7 +192,7 @@ export interface ComponentRelationship {
   properties?: Record<string, string>;
 }
 
-export type CellSource = 'extracted' | 'calculated' | 'manual' | 'missing';
+export type CellSource = 'extracted' | 'calculated' | 'manual' | 'missing' | 'review_required';
 
 export type CellFontFamily = 'default' | 'sans' | 'mono' | 'serif' | 'display';
 
@@ -325,6 +326,7 @@ export interface ExtractionSettings {
   includeTslTables: boolean;
   flagMissingCompanionData: boolean;
   strictRdsoValidation: boolean;
+  minSignalConfidence: number; // minimum confidence (0-1) for a signal to be emitted into route rows
 }
 
 export interface ExtractionProgressStage {

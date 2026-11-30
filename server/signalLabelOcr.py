@@ -28,17 +28,28 @@ except ImportError:
 
 
 VALID_SIG_RE = re.compile(
-    r'^(?:(?:S|SH|GS|C|IB|A|ID|D)[-]?\d{1,3}[A-DFGHJ-SU-Z]?|[1-9]\d?(?:ID|D|A|B|C|CO)?|\d{2,3}\/(?:ID|D|S|C)\d{1,3}[A-Z]?)$',
+    r'^(?:(?:S|SH|GS|C|IB|ID|D)[-]?\d{1,4}[A-D]?|[1-9]\d?(?:\s*ID|D|A|CO)?|(?:S|D|ID)?\d{1,3}\/(?:ID|D|S|C)[0-9]\d{0,2}[A-D]?)$',
     re.IGNORECASE,
 )
+
+VALID_POINT_RE = re.compile(r'^(?:P[-]?\d{1,3}[AB]?|PT[-]?\d{1,3}[AB]?)$', re.IGNORECASE)
+VALID_TC_RE = re.compile(r'^(?:\d{1,3}(?:\/\d{1,3})?[A-C]{0,2}T|C\d{1,2}T|H\d{1,2}[A-C]{0,2}T|\d{2,4}AC)$', re.IGNORECASE)
 
 
 def normalize_ocr_token(clean: str) -> str:
     # Fix leading '1D' -> 'ID' (Inner Distant, e.g. 1DO1 -> ID01, 1D206 -> ID206)
     if re.match(r'^1D[0-9OQ]{1,3}[A-Z]?$', clean):
         clean = 'ID' + clean[2:]
+    # Fix trailing '1D' after numbers (e.g. 1011D -> 101 ID)
+    m_tr = re.match(r'^([1-9]\d{1,2})1D$', clean)
+    if m_tr:
+        return f'{m_tr.group(1)} ID'
+    # Fix trailing '0' after compound '/' (e.g. 52/1020 -> 52/102D)
+    m_sl = re.match(r'^((?:[SD]?\d{1,3}|ID\d{1,3})\/[1-9]\d{1,2})0$', clean)
+    if m_sl:
+        return m_sl.group(1) + 'D'
     # Fix common CAD SHX OCR confusions in signal IDs (e.g. SO3 -> S03, CQO2 -> C02, COQ4 -> C04)
-    m = re.match(r'^(SH|GS|IB|ID|S|C|D|A)[-]?([0-9OQ]{1,3}[A-Z]?)$', clean)
+    m = re.match(r'^(SH|GS|IB|ID|S|C|D|A)[-]?([0-9OQ]{1,4}[A-Z]?)$', clean)
     if m:
         prefix, body = m.group(1), m.group(2)
         if re.search(r'[0-9]', body):
@@ -199,15 +210,17 @@ def run_pdf_ocr(pdf_path: str, page_num: int, targets: list):
             max_x = float(t.get('maxX', cx + 10.0))
             min_y = float(t.get('minY', cy_cad - 4.0))
             max_y = float(t.get('maxY', cy_cad + 4.0))
-            pad_x = float(t.get('padX', 18.0))
+            head_h = max(4.0, max_y - min_y)
+            pad_x = float(t.get('padX', max(24.0, head_h * 2.5)))
+            corridor_h = max(24.0, head_h * 3.0)
             # Whole-head horizontal bounds + above/below label corridors in PDF Y coordinates
             x0 = max(0.0, min_x - pad_x)
             x1 = min(page_w, max_x + pad_x)
             cy_pdf_top = page_h - max_y
             cy_pdf_bot = page_h - min_y
             corridors = [
-                (max(0.0, cy_pdf_bot - 1.0), min(page_h, cy_pdf_bot + 16.0)),
-                (max(0.0, cy_pdf_top - 16.0), min(page_h, cy_pdf_top + 1.0)),
+                (max(0.0, cy_pdf_bot - 1.0), min(page_h, cy_pdf_bot + corridor_h)),
+                (max(0.0, cy_pdf_top - corridor_h), min(page_h, cy_pdf_top + 1.0)),
             ]
             for y0, y1 in corridors:
                 clip = pymupdf.Rect(x0, y0, x1, y1)
@@ -227,7 +240,8 @@ def run_pdf_ocr(pdf_path: str, page_num: int, targets: list):
         tid, x0, y0, page_h, img = job
         cx_box = round(x0 + img.width / (2.0 * scale_fac), 2)
         cy_box = round(page_h - (y0 + img.height / (2.0 * scale_fac)), 2)
-        return tid, cx_box, cy_box, ocr_word_image(img, psm=6)
+        toks = ocr_word_image(img, psm=7) or ocr_word_image(img, psm=6) or ocr_word_image(img, psm=11)
+        return tid, cx_box, cy_box, toks
 
     with ThreadPoolExecutor(max_workers=6) as executor:
         for tid, cx_box, cy_box, toks in executor.map(process_pdf_job, jobs):
@@ -298,22 +312,30 @@ def run_dwg_ocr(targets: list):
         tid, g_min_x, g_max_x, g_min_y, g_max_y, grp = job
         span_x = max(0.5, g_max_x - g_min_x)
         span_y = max(0.5, g_max_y - g_min_y)
-        img_h = 120
-        img_w = max(100, min(460, int((span_x / span_y) * 70) + 60))
+        target_char_h = 48
+        pad_x = 24
+        pad_y = 18
+        scale_px = target_char_h / span_y
+        img_w = max(96, min(560, int(span_x * scale_px) + pad_x * 2))
+        img_h = target_char_h + pad_y * 2
+        draw_w = img_w - pad_x * 2
+        draw_h = img_h - pad_y * 2
         img = Image.new('L', (img_w, img_h), 255)
         draw = ImageDraw.Draw(img)
         for _, _, _, _, poly in grp:
             pts = [
                 (
-                    (float(p[0]) - g_min_x) / span_x * (img_w - 50) + 25,
-                    (g_max_y - float(p[1])) / span_y * (img_h - 50) + 25,
+                    (float(p[0]) - g_min_x) / span_x * draw_w + pad_x,
+                    (g_max_y - float(p[1])) / span_y * draw_h + pad_y,
                 )
                 for p in poly
             ]
             if len(pts) >= 2:
-                draw.line(pts, fill=0, width=4)
-        img = img.filter(ImageFilter.MinFilter(3))
-        toks = ocr_word_image(img, psm=7)
+                draw.line(pts, fill=0, width=3)
+        toks = ocr_word_image(img, psm=8)
+        for tok7 in ocr_word_image(img, psm=7):
+            if tok7 not in toks:
+                toks.append(tok7)
         wx = round((g_min_x + g_max_x) / 2.0, 2)
         wy = round((g_min_y + g_max_y) / 2.0, 2)
         return tid, toks, wx, wy

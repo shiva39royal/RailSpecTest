@@ -225,6 +225,7 @@ export const DEFAULT_EXTRACTION_SETTINGS: ExtractionSettings = {
   includeTslTables: true,
   flagMissingCompanionData: true,
   strictRdsoValidation: true,
+  minSignalConfidence: 0.7,
 };
 
 export function createEmptyMetadata(): DocumentMetadata {

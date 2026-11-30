@@ -53,8 +53,8 @@ export function classifySignalByStrictRules(
     };
   }
 
-  // Check "ID" BEFORE "D"
-  if (/ID$/i.test(base) || /\/ID\d*$/i.test(base)) {
+  // Check "ID" BEFORE "D" — support both trailing (1ID, 1 ID, /ID02) and leading (ID01, ID206, D01, D206) forms!
+  if (/ID$/i.test(base) || /\/ID\d*$/i.test(base) || /^ID[-]?\d{1,3}[A-Z]?$/i.test(base)) {
     return {
       startsWithS,
       kind: 'inner_distant',
@@ -64,7 +64,11 @@ export function classifySignalByStrictRules(
     };
   }
 
-  if (/D$/i.test(base) || /\/D\d*$/i.test(base)) {
+  if (
+    (/D$/i.test(base) && !/ID$/i.test(base)) ||
+    /\/D\d*$/i.test(base) ||
+    (/^D[-]?\d{1,3}[A-Z]?$/i.test(base) && !/^DP/i.test(base))
+  ) {
     return {
       startsWithS,
       kind: 'distant',
@@ -227,18 +231,18 @@ export function normalizeComponentByPrefix(comp: ExtractedComponent): ExtractedC
       subType: comp.subType && !/infrastructure/i.test(comp.subType) ? comp.subType : 'Pointer (Point)',
     };
   }
-  if (/^(?:S|SH|GS|C|IB)\d+/i.test(upper)) {
-    return {
-      ...comp,
-      category: 'signal',
-      subType: comp.subType && !/infrastructure/i.test(comp.subType) ? comp.subType : 'Signal',
-    };
-  }
-  if (/^(?:\d+[A-Z]{0,2}T|C\d+T|\d+AC|(?:UP|DN)[_-]?BPAC[-\s]?\d+|DMT|UMT|CLT|ULT|MLT|LLT|RMT|LMT|CMT|TC[-\s]?\d+|\d+[A-Z]*\s*TC|DP[-\s]?\d+)/i.test(upper)) {
+  if (/^(?:\d+(?:[-\/]\d+)?[A-Z]{0,2}T|C\d+T|\d+AC|(?:UP|DN)[_-]?BPAC[-\s]?\d+|DMT|UMT|CLT|ULT|MLT|LLT|RMT|LMT|CMT|TC[-\s]?\d+|\d+[A-Z]*\s*TC|DP[-\s]?\d+)/i.test(upper)) {
     return {
       ...comp,
       category: 'track_circuit',
       subType: comp.subType && !/infrastructure/i.test(comp.subType) ? comp.subType : 'Track Circuit',
+    };
+  }
+  if (/^(?:S|SH|GS|C|IB|ID)\d+/i.test(upper) || (/^D[-]?\d+/i.test(upper) && !/^DP/i.test(upper))) {
+    return {
+      ...comp,
+      category: 'signal',
+      subType: comp.subType && !/infrastructure/i.test(comp.subType) ? comp.subType : 'Signal',
     };
   }
   if (/^LC/i.test(upper)) {

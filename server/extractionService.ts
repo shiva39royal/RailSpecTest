@@ -434,9 +434,113 @@ export async function runDynamicExtraction(
     req.settings
   );
 
-  // If any real signal/shunt heads had vectorized (exploded SHX) labels, run targeted whole-head OCR
+  const countCompCat = (cat: string) =>
+    (detResult.components || []).filter((c) => c.category === cat).length;
+
+  // Pass 2 (DWG/DXF only): High-DPI Tiled Vector Rasterizer & 4-Direction Head Zoom OCR
+  // Recovers SHX/exploded vector text (Station headers, Signal labels, Points, TCs, RFIDs)
+  if (
+    req.drawing.format !== 'PDF' &&
+    cadData.entities.length > 0 &&
+    (cadData.textAnnotations.length < 180 ||
+      countCompCat('signal') < 8 ||
+      countCompCat('point') === 0 ||
+      countCompCat('track_circuit') === 0 ||
+      (detResult.reviewCandidates || []).some((rc) => !rc.isShunt))
+  ) {
+    const dwgOcrScript = path.resolve(process.cwd(), 'server', 'dwgRasterOcr.py');
+    if (fs.existsSync(dwgOcrScript)) {
+      const tmpIn = path.join(os.tmpdir(), `dwg_ocr_in_${Date.now()}.ndjson`);
+      const tmpOut = path.join(os.tmpdir(), `dwg_ocr_out_${Date.now()}.json`);
+      try {
+        const reviewCandidates = (detResult.reviewCandidates || []).slice(0, 60).map((rc) => ({
+          id: rc.id,
+          x: rc.x,
+          y: rc.y,
+          minX: rc.minX,
+          maxX: rc.maxX,
+          minY: rc.minY,
+          maxY: rc.maxY,
+        }));
+        const fd = fs.openSync(tmpIn, 'w');
+        try {
+          fs.writeSync(fd, JSON.stringify({ bounds: cadData.bounds, reviewCandidates }) + '\n');
+          const batchSize = 2000;
+          for (let i = 0; i < cadData.entities.length; i += batchSize) {
+            const batch = cadData.entities.slice(i, i + batchSize).map((e) => ({
+              type: e.type,
+              center: e.center,
+              radius: e.radius,
+              points: e.points,
+            }));
+            fs.writeSync(fd, JSON.stringify(batch) + '\n');
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+
+        const pythonBin = process.env.PYTHON_PATH || 'python';
+        await execFileAsync(pythonBin, [dwgOcrScript, tmpIn, tmpOut], { timeout: 240000 });
+        if (fs.existsSync(tmpOut)) {
+          const ocrData: {
+            annotations?: Array<{ id?: string; text: string; x: number; y: number; height?: number; confidence?: number }>;
+            headLabels?: Record<string, Array<{ text: string; x: number; y: number; confidence?: number }>>;
+          } = JSON.parse(fs.readFileSync(tmpOut, 'utf8'));
+          const combinedAnns: Array<{ id?: string; text: string; x: number; y: number; height?: number; confidence?: number }> = [
+            ...(ocrData.annotations || []),
+          ];
+          for (const [hid, hlList] of Object.entries(ocrData.headLabels || {})) {
+            for (let hi = 0; hi < hlList.length; hi++) {
+              const hTok = hlList[hi];
+              combinedAnns.push({
+                id: `dwg_head_${hid}_${hi}`,
+                text: hTok.text,
+                x: hTok.x,
+                y: hTok.y,
+                height: 1.8,
+                confidence: hTok.confidence,
+              });
+            }
+          }
+          let added = 0;
+          for (let idx = 0; idx < combinedAnns.length; idx++) {
+            const tok = combinedAnns[idx];
+            const cleanTxt = (tok.text || '').trim();
+            if (!cleanTxt) continue;
+            const dupExisting = cadData.textAnnotations.some(
+              (nt) =>
+                nt.text.trim().toUpperCase() === cleanTxt.toUpperCase() &&
+                Math.hypot(nt.x - tok.x, nt.y - tok.y) <= 5
+            );
+            if (dupExisting) continue;
+            cadData.textAnnotations.push({
+              id: tok.id || `dwg_ocr_${idx}`,
+              text: cleanTxt,
+              x: tok.x,
+              y: tok.y,
+              height: tok.height || 1.4,
+              layer: 'OCR_TEXT',
+              confidence: tok.confidence,
+            });
+            added++;
+          }
+          if (added > 0) {
+            detResult = extractComponentsFromCad(cadData, sourceLabel, req.settings);
+          }
+        }
+      } catch {
+        // Graceful fallback: continue with existing CAD annotations if DWG OCR fails
+      } finally {
+        try { fs.unlinkSync(tmpIn); } catch { /* ignore */ }
+        try { fs.unlinkSync(tmpOut); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  // Pass 3: Targeted whole-head & turnout/TC anchor OCR via signalLabelOcr.py
   const unlabeledCandidates = detResult.reviewCandidates || [];
-  if (unlabeledCandidates.length > 0 && req.filePath && fs.existsSync(req.filePath)) {
+  const anchorCandidates = detResult.ocrAnchors || [];
+  if ((unlabeledCandidates.length > 0 || anchorCandidates.length > 0) && req.filePath && fs.existsSync(req.filePath)) {
     const scriptPath = path.resolve(process.cwd(), 'server', 'signalLabelOcr.py');
     if (fs.existsSync(scriptPath)) {
       const targets: Array<{
@@ -447,23 +551,44 @@ export async function runDynamicExtraction(
         maxX: number;
         minY: number;
         maxY: number;
+        allowPointsTcs?: boolean;
         polylines?: number[][][];
       }> = [];
-      for (const s of unlabeledCandidates) {
+      const pushTarget = (
+        id: string,
+        x: number,
+        y: number,
+        minX: number,
+        maxX: number,
+        minY: number,
+        maxY: number,
+        allowPointsTcs: boolean
+      ) => {
         if (req.drawing.format === 'PDF') {
-          targets.push({ id: s.id, x: s.x, y: s.y, minX: s.minX, maxX: s.maxX, minY: s.minY, maxY: s.maxY });
-        } else {
-          const polylines: number[][][] = [];
-          for (const e of cadData.entities) {
-            if ((e.type === 'LINE' || e.type === 'LWPOLYLINE' || e.type === 'POLYLINE') && e.points && e.points.length >= 2) {
-              const pts = e.points;
-              if (pts.some((p) => p.x >= s.minX - 18 && p.x <= s.maxX + 18 && p.y >= s.minY - 10 && p.y <= s.maxY + 10)) {
-                polylines.push(pts.map((p) => [p.x, p.y]));
-              }
+          targets.push({ id, x, y, minX, maxX, minY, maxY, allowPointsTcs });
+          return;
+        }
+        const headH = Math.max(2, maxY - minY);
+        const padX = Math.max(8, headH * 9);
+        const padY = Math.max(5, headH * 5.5);
+        const polylines: number[][][] = [];
+        for (const e of cadData.entities) {
+          if (e.points && e.points.length >= 2 && (e.type === 'LINE' || e.type === 'LWPOLYLINE' || e.type === 'POLYLINE')) {
+            const pts = e.points;
+            if (pts.some((p) => p.x >= minX - padX && p.x <= maxX + padX && p.y >= minY - padY && p.y <= maxY + padY)) {
+              polylines.push(pts.map((p) => [p.x, p.y]));
             }
           }
-          targets.push({ id: s.id, x: s.x, y: s.y, minX: s.minX, maxX: s.maxX, minY: s.minY, maxY: s.maxY, polylines });
         }
+        targets.push({ id, x, y, minX, maxX, minY, maxY, allowPointsTcs, polylines });
+      };
+
+      for (const s of unlabeledCandidates) {
+        pushTarget(s.id, s.x, s.y, s.minX, s.maxX, s.minY, s.maxY, false);
+      }
+      for (const anc of anchorCandidates) {
+        const span = 6;
+        pushTarget(anc.id, anc.x, anc.y, anc.x - span, anc.x + span, anc.y - span, anc.y + span, true);
       }
 
       if (targets.length > 0) {
@@ -531,14 +656,37 @@ export async function runDynamicExtraction(
       ? await getPdfPageMetadata(req.filePath, targetPage)
       : null;
 
+  const pickStationName = (): string => {
+    const hName = String(hints.stationName || '').trim();
+    const pdfName = String(pdfHeaderMeta?.stationName || '').trim();
+    const hCode = String(hints.stationCode || '').trim().toUpperCase();
+    const pdfCode = String(pdfHeaderMeta?.stationCode || '').trim().toUpperCase();
+    if (
+      pdfName &&
+      (!hName ||
+        hName.length < 4 ||
+        (pdfName.length > hName.length &&
+          (pdfName.toUpperCase().includes(hName.toUpperCase()) || (hCode && pdfCode === hCode))))
+    ) {
+      return pdfName;
+    }
+    return String(hName || primaryTocMeta.stationName || companionHints.stationName || pdfName || '').trim();
+  };
+  const pickStationCode = (chosenName: string): string => {
+    const hCode = String(hints.stationCode || '').trim();
+    const pdfCode = String(pdfHeaderMeta?.stationCode || '').trim();
+    if (pdfCode && (!hCode || hCode === hints.stationName || (chosenName === pdfHeaderMeta?.stationName && pdfCode.length <= 6))) {
+      return pdfCode;
+    }
+    return String(hCode || primaryTocMeta.stationCode || companionHints.stationCode || pdfCode || '').trim();
+  };
+  const resolvedStationName = pickStationName();
+  const resolvedStationCode = pickStationCode(resolvedStationName);
+
   const metadata: DocumentMetadata = {
     ...emptyMeta,
-    stationName: String(
-      hints.stationName || primaryTocMeta.stationName || companionHints.stationName || pdfHeaderMeta?.stationName || ''
-    ).trim(),
-    stationCode: String(
-      hints.stationCode || primaryTocMeta.stationCode || companionHints.stationCode || pdfHeaderMeta?.stationCode || ''
-    ).trim(),
+    stationName: resolvedStationName,
+    stationCode: resolvedStationCode,
     stationId: String(
       hints.stationId || primaryTocMeta.stationId || companionHints.stationId || pdfHeaderMeta?.stationId || ''
     ).trim(),
@@ -607,56 +755,8 @@ export async function runDynamicExtraction(
     componentsMap.set(norm.label.toUpperCase(), norm);
   }
 
-  // Ensure any signals mentioned in an explicitly attached companion Table 1 exist in components list
-  if (companionTables.table1_control.length > 0) {
-    for (const row of companionTables.table1_control) {
-      const entrySig = (row.cells.entrySignal || '').trim();
-      const exitSig = (row.cells.exitSignal || '').trim();
-      const footTag = (row.cells.entryFootTag || '').trim();
-      if (entrySig && !/^(?:SIG|SH)_\d+$/i.test(entrySig) && !componentsMap.has(entrySig.toUpperCase())) {
-        componentsMap.set(entrySig.toUpperCase(), {
-          id: `sig_toc_${componentsMap.size + 1}`,
-          label: entrySig,
-          category: 'signal',
-          subType: (row.cells.signalType || 'Signal').trim(),
-          direction: 'Unknown',
-          layer: 'TOC_VERIFIED',
-          properties: {},
-          relatedIds: [],
-          confidence: 1.0,
-          sourceTrace: 'Verified from Table of Control companion sheet',
-        });
-      }
-      if (exitSig && exitSig !== '-' && !/^(?:SIG|SH)_\d+$/i.test(exitSig) && !componentsMap.has(exitSig.toUpperCase())) {
-        componentsMap.set(exitSig.toUpperCase(), {
-          id: `sig_toc_${componentsMap.size + 1}`,
-          label: exitSig,
-          category: 'signal',
-          subType: 'Signal',
-          direction: 'Unknown',
-          layer: 'TOC_VERIFIED',
-          properties: {},
-          relatedIds: [],
-          confidence: 1.0,
-          sourceTrace: 'Verified from Table of Control companion sheet',
-        });
-      }
-      if (footTag && footTag !== '-' && !componentsMap.has(footTag.toUpperCase())) {
-        componentsMap.set(footTag.toUpperCase(), {
-          id: `rfid_toc_${componentsMap.size + 1}`,
-          label: footTag,
-          category: 'rfid_tag',
-          subType: 'Signal Foot Tag (S)',
-          direction: 'Unknown',
-          layer: 'TOC_VERIFIED',
-          properties: {},
-          relatedIds: [],
-          confidence: 1.0,
-          sourceTrace: 'Verified from Table of Control companion sheet',
-        });
-      }
-    }
-  }
+  // Companion sheets are used ONLY for metadata hints and table rows (handled earlier).
+  // Signal/RFID identity comes solely from CAD detection — companion-sheet IDs are NOT trusted.
 
   const components: ExtractedComponent[] = Array.from(componentsMap.values());
   const relationships: ComponentRelationship[] = [...(detResult.relationships || [])];
@@ -685,6 +785,27 @@ export async function runDynamicExtraction(
         description: `Route ${entry} → ${exit} on ${row.cells.line || 'Track'}${row.cells.distanceMeters ? ` (${row.cells.distanceMeters}m)` : ''}: Tags [${row.cells.enRouteTags || '-'}]`,
       });
     }
+  }
+
+  // Drop route rows whose entry/exit signal ID is not in the detected CAD components set.
+  const detectedSignalLabels = new Set(
+    (detResult.components || [])
+      .filter((c) => c.category === 'signal')
+      .map((c) => c.label.toUpperCase())
+  );
+  const beforeCount = baseTables.table1_control.length;
+  baseTables.table1_control = baseTables.table1_control.filter((row) => {
+    const entry = (row.cells.entrySignal || '').trim().toUpperCase();
+    const exit = (row.cells.exitSignal || '').trim().toUpperCase();
+    if (entry && !detectedSignalLabels.has(entry)) return false;
+    if (exit && exit !== '-' && !detectedSignalLabels.has(exit)) return false;
+    return true;
+  });
+  const dropped = beforeCount - baseTables.table1_control.length;
+  if (dropped > 0) {
+    (detResult.missingCompanionInfo = detResult.missingCompanionInfo || []).push(
+      `Dropped ${dropped} route row(s) with signal IDs not found in detected components.`
+    );
   }
 
   // Enforce strict RDSO invariants, recalculations, and audit validation offline

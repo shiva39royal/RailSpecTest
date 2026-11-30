@@ -68,20 +68,30 @@ function extractLayoutMetadataFromTexts(texts: string[]): DetectedLayoutMeta {
   let stationId = '';
   const kmValues: number[] = [];
   let explicitStationKm = '';
+  const nameCodeCounts = new Map<string, { name: string; code: string; count: number; score: number }>();
 
   for (const raw of texts) {
     const clean = raw.replace(/\s+/g, ' ').trim();
     if (!clean) continue;
 
-    // 1. Station Name + Code e.g. "CHITGIDDA (CTF)"
-    if (!stationName || !stationCode) {
-      const mNameCode = clean.match(/\b([A-Z][A-Z\s.-]{2,24}?)\s*\(([A-Z]{2,5})\)/);
-      if (mNameCode) {
-        const candName = mNameCode[1].trim();
-        const candCode = mNameCode[2].trim();
-        if (!GENERIC_HEADER_WORDS.has(candName.toUpperCase())) {
-          stationName = stationName || candName;
-          stationCode = stationCode || candCode;
+    // 1. Collect all Station Name + Code candidates e.g. "WANGAPALLI (WP)", scoring away adjacent junctions & Km arrows
+    const mNameCode = clean.match(/\b([A-Z][A-Z\s.-]{2,24}?)\s*\(([A-Z]{2,5})\)/);
+    if (mNameCode) {
+      const candName = mNameCode[1].trim();
+      const candCode = mNameCode[2].trim();
+      if (
+        !GENERIC_HEADER_WORDS.has(candName.toUpperCase()) &&
+        !/\d+\s*KM/i.test(clean) &&
+        !/\b(?:TOWARDS|FROM|ADJACENT|TO\s+[A-Z]+)/i.test(clean)
+      ) {
+        const key = `${candName.toUpperCase()}|${candCode.toUpperCase()}`;
+        const prev = nameCodeCounts.get(key);
+        const isJunction = /\bJN\.?$/i.test(candName);
+        if (prev) {
+          prev.count += 1;
+          prev.score += isJunction ? 0 : 3;
+        } else {
+          nameCodeCounts.set(key, { name: candName, code: candCode, count: 1, score: isJunction ? -4 : 1 });
         }
       }
     }
@@ -115,6 +125,14 @@ function extractLayoutMetadataFromTexts(texts: string[]): DetectedLayoutMeta {
       if (Number.isFinite(val) && val > 0 && val < 5000) {
         kmValues.push(val);
       }
+    }
+  }
+
+  if ((!stationName || !stationCode) && nameCodeCounts.size > 0) {
+    const bestCand = Array.from(nameCodeCounts.values()).sort((a, b) => b.score - a.score || b.count - a.count)[0];
+    if (bestCand) {
+      if (!stationName) stationName = bestCand.name;
+      if (!stationCode) stationCode = bestCand.code;
     }
   }
 
@@ -1191,14 +1209,14 @@ export function DrawingViewer({
           </div>
         </div>
 
-        {/* Station Layout Metadata Strip above viewport (always prioritizes active drawing's own detected metadata) */}
+        {/* Station Layout Metadata Strip above viewport (verified backend extraction wins once run) */}
         {(() => {
-          const stationName = detectedMeta.stationName || metadata?.stationName?.trim();
-          const stationCode = detectedMeta.stationCode || metadata?.stationCode?.trim();
-          const stationId = detectedMeta.stationId || metadata?.stationId?.trim();
-          const kmDetails = detectedMeta.kmDetails || metadata?.stationKm?.trim();
-          const division = detectedMeta.division || metadata?.division?.trim();
-          const section = detectedMeta.section || metadata?.section?.trim();
+          const stationName = metadata?.stationName?.trim() || detectedMeta.stationName;
+          const stationCode = metadata?.stationCode?.trim() || detectedMeta.stationCode;
+          const stationId = metadata?.stationId?.trim() || detectedMeta.stationId;
+          const kmDetails = metadata?.stationKm?.trim() || detectedMeta.kmDetails;
+          const division = metadata?.division?.trim() || detectedMeta.division;
+          const section = metadata?.section?.trim() || detectedMeta.section;
           return (
             <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-1.5 px-4 py-2 bg-slate-100/80 border-b border-slate-200 text-xs">
               <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
