@@ -31,6 +31,7 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
     textGrid,
     scaleFactor,
     localScale,
+    medianLampR,
     triangles,
     triGrid,
     isInNonTrackZone,
@@ -39,8 +40,12 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
     circleAspects,
     detectedCircles,
     signalClusters,
+    quarterDomes,
+    localGapY,
+    findHostRail,
   } = s1;
 
+  void cadHeight;
   const claimedNonSignalTextIds = new Set<string>();
 
   const isPairedSwitchLabel = (label: string, x: number, y: number, selfId: string): boolean =>
@@ -69,30 +74,56 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
     U: 'RFID Tag',
   };
 
+  const triSizes = triangles.map((tr) => tr.size).sort((a, b) => a - b);
+  const dominantTriSize = triSizes.length >= 4 ? triSizes[Math.floor(triSizes.length * 0.65)] : (triSizes[0] || 0);
+  const rfidExplicitTexts = allTexts.filter(
+    (t) => !isInNonTrackZone(t.x, t.y) && !isProseNoteText(t.clean) && /^R[-\s]?\d+[A-Z0-9-]*$/i.test(t.clean)
+  );
+  const rfidExplicitGrid = new SpatialGrid(rfidExplicitTexts, Math.max(40, 60 * scaleFactor));
+
   const rfidTags: DetectedRfidTag[] = [];
   const seenRfid = new Set<string>();
-  const searchRadius = Math.max(cadHeight * 0.12, 80);
 
   for (const t of allTexts) {
     if (isInNonTrackZone(t.x, t.y) || isProseNoteText(t.clean)) continue;
+    const tagGapY = localGapY(t.x, t.y);
+    const maxTriDy = Math.max(8 * localScale, tagGapY * 0.48);
+    const maxTriDx = Math.max(24 * localScale, medianLampR * 18);
+    const searchRadius = Math.max(maxTriDx, maxTriDy);
+
     const m = t.clean.match(/^(R[-\s]?\d+[A-Z0-9-]*)$/i);
     let rawTag = '';
     let preMatchedTri: (typeof triangles)[0] | null = null;
     if (m) {
       rawTag = m[1].toUpperCase().replace(/\s+/g, '-').replace(/^R(\d)/, 'R-$1');
     } else if (/^\d{3,4}(?:-?F)?$/i.test(t.clean)) {
+      // Never hijack bare 3-4 digit automatic/stop signal numbers sitting beside a signal head
+      const sigHeadReach = Math.max(16 * localScale, medianLampR * 12);
+      const nearSignalHead = signalClusters.some((grp) => {
+        if (grp.length < 2) return false;
+        const gx = grp.reduce((acc, g) => acc + g.x, 0) / grp.length;
+        const gy = grp.reduce((acc, g) => acc + g.y, 0) / grp.length;
+        return Math.hypot(gx - t.x, (gy - t.y) * 1.4) <= sigHeadReach;
+      });
+      if (nearSignalHead) continue;
+
       let bestT: (typeof triangles)[0] | null = null;
       let bestTD = Infinity;
-      for (const tri of triGrid.queryRadius(t.x, t.y, Math.max(30, 30 * scaleFactor))) {
-        const d = Math.hypot(tri.cx - t.x, tri.cy - t.y);
-        if (d < bestTD && d <= Math.max(tri.size * 3.5, 24 * scaleFactor)) {
+      const smallReach = Math.max(14 * localScale, medianLampR * 8);
+      for (const tri of triGrid.queryRadius(t.x, t.y, smallReach)) {
+        if (dominantTriSize > 0 && tri.size < dominantTriSize * 0.60) continue;
+        const dx = Math.abs(tri.cx - t.x);
+        const dy = Math.abs(tri.cy - t.y);
+        if (dy > maxTriDy || dx > smallReach) continue;
+        const d = Math.hypot(dx, dy * 2.5);
+        if (d < bestTD && d <= Math.max(tri.size * 4.5, smallReach)) {
           bestTD = d;
           bestT = tri;
         }
       }
       if (!bestT) continue;
       const hasExplicitNearTri = textGrid
-        .queryRadius(bestT.cx, bestT.cy, 22 * scaleFactor)
+        .queryRadius(bestT.cx, bestT.cy, Math.max(30 * localScale, tagGapY * 0.48))
         .some((cand) => cand.id !== t.id && /^R[-\s]?\d{2,4}/i.test(cand.clean));
       if (hasExplicitNearTri) continue;
       preMatchedTri = bestT;
@@ -106,36 +137,70 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
     if (seenRfid.has(dedupKey)) continue;
     seenRfid.add(dedupKey);
 
-    let bestTri = preMatchedTri;
-    let bestTriDist = preMatchedTri ? Math.hypot(preMatchedTri.cx - t.x, preMatchedTri.cy - t.y) : Infinity;
-    if (!bestTri) {
-      for (const tri of triGrid.queryRadius(t.x, t.y, searchRadius)) {
-        const dist = Math.hypot(tri.cx - t.x, tri.cy - t.y);
-        if (dist < bestTriDist && dist <= Math.max(tri.size * 5, searchRadius)) {
-          bestTriDist = dist;
-          bestTri = tri;
-        }
-      }
-    }
-
     let roleCode: DetectedRfidTag['roleCode'] = 'U';
     let bestRoleScore = Infinity;
     let bestRoleCand: AnnotatedText | null = null;
-    const roleRadius = 24 * scaleFactor;
-    for (const cand of textGrid.queryRadius(t.x, t.y, roleRadius)) {
+    const roleDx = Math.max(16 * localScale, medianLampR * 12);
+    const roleDy = maxTriDy;
+    for (const cand of textGrid.queryBox(t.x - roleDx, t.y - roleDy, t.x + roleDx, t.y + roleDy)) {
       if (!/^[SNTGLAX]$/i.test(cand.clean)) continue;
-      const dist = Math.hypot(cand.x - t.x, cand.y - t.y);
-      if (dist > roleRadius) continue;
+      const dx = Math.abs(cand.x - t.x);
+      const dy = Math.abs(cand.y - t.y);
+      if (dx > roleDx || dy > roleDy) continue;
+      const dist = Math.hypot(dx, dy * 2.2);
       const isOcr = cand.layer === 'OCR_TEXT' || cand.layer === 'SIG_OCR';
       const code = cand.clean.toUpperCase() as DetectedRfidTag['roleCode'];
-      const effectiveScore = dist + (isOcr ? 6 * scaleFactor : 0) - (code === 'S' ? 2 * scaleFactor : 0);
+      const effectiveScore = dist + (isOcr ? 6 * localScale : 0) - (code === 'S' ? 2 * localScale : 0);
       if (effectiveScore < bestRoleScore) {
         bestRoleScore = effectiveScore;
         roleCode = code;
         bestRoleCand = cand;
       }
     }
+    void searchRadius;
     if (bestRoleCand) claimedNonSignalTextIds.add(bestRoleCand.id);
+
+    const approxHostRail = findHostRail(t.x, t.y, t.blockSource);
+    let bestTri = preMatchedTri;
+    let bestTriScore = Infinity;
+    if (!bestTri) {
+      for (const tri of triGrid.queryBox(t.x - maxTriDx, t.y - maxTriDy, t.x + maxTriDx, t.y + maxTriDy)) {
+        const dx = Math.abs(tri.cx - t.x);
+        const dy = Math.abs(tri.cy - t.y);
+        if (dy > maxTriDy || dx > maxTriDx) continue;
+        // Turnout [T] boxes lack directional triangles — only accept a full-sized centered triangle not owned elsewhere
+        const subSizePen = dominantTriSize > 0 && tri.size < dominantTriSize * 0.62 ? 60 * localScale : 0;
+        if (roleCode === 'T') {
+          if (subSizePen > 0 || dx > Math.max(8 * localScale, medianLampR * 5)) continue;
+        }
+        const railDy = approxHostRail ? Math.abs(tri.cy - approxHostRail.y) : dy;
+        const crossRailPen =
+          approxHostRail && railDy > Math.max(4 * localScale, tagGapY * 0.35) ? 45 * localScale : 0;
+        const myDist = Math.hypot(dx, dy * 0.5);
+        const closerOther = rfidExplicitGrid
+          .queryRadius(tri.cx, tri.cy, maxTriDx)
+          .some((other) => other.id !== t.id && Math.hypot(tri.cx - other.x, (tri.cy - other.y) * 0.5) < myDist * 0.65);
+        const ownerPen = closerOther ? 40 * localScale : 0;
+        const score = dx * 1.3 + railDy * 2.0 + dy * 0.35 + subSizePen + crossRailPen + ownerPen;
+        if (score < bestTriScore) {
+          bestTriScore = score;
+          bestTri = tri;
+        }
+      }
+      if (bestTri && dominantTriSize > 0 && bestTri.size < dominantTriSize * 0.55) {
+        bestTri = null;
+      }
+    }
+
+    if (roleCode === 'U' && bestTri) {
+      for (const cand of textGrid.queryRadius(bestTri.cx, bestTri.cy, Math.max(12 * localScale, medianLampR * 8))) {
+        if (/^[SNTGLAX]$/i.test(cand.clean)) {
+          roleCode = cand.clean.toUpperCase() as DetectedRfidTag['roleCode'];
+          claimedNonSignalTextIds.add(cand.id);
+          break;
+        }
+      }
+    }
     if (roleCode === 'U' && bestTri?.blockSource) {
       const bm = bestTri.blockSource.match(/RFID\s*-\s*([SNTGLAX])\b/i);
       if (bm) roleCode = bm[1].toUpperCase() as DetectedRfidTag['roleCode'];
@@ -196,7 +261,12 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
 
     const hasFmNear = textGrid
       .queryRadius(t.x, t.y, 38 * scaleFactor)
-      .some((cand) => /^FM$/i.test(cand.clean) && Math.hypot(cand.x - t.x, cand.y - t.y) < 38 * scaleFactor);
+      .some(
+        (cand) =>
+          /^FM$/i.test(cand.clean) &&
+          Math.abs(cand.y - t.y) <= tagGapY * 0.55 &&
+          Math.hypot(cand.x - t.x, cand.y - t.y) < 38 * scaleFactor
+      );
     const isFoulingMark = rawTag.endsWith('-F') || hasFmNear;
     const finalLabel = isFoulingMark && !rawTag.endsWith('-F') ? `${rawTag}-F` : rawTag;
     const isDotted = Boolean(
@@ -204,6 +274,7 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
       (bestTri?.blockSource || '').toLowerCase().includes('doted')
     );
 
+    const tagHostRail = findHostRail(bestTri?.cx ?? t.x, bestTri?.cy ?? t.y, bestTri?.blockSource || t.blockSource);
     rfidTags.push({
       id: `rfid_${rfidTags.length + 1}`,
       label: finalLabel,
@@ -223,6 +294,7 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
       directionResetNote,
       isFoulingMark,
       isDotted,
+      hostRailId: tagHostRail?.railId,
       blockSource: bestTri?.blockSource || t.blockSource,
     });
   }
@@ -235,8 +307,13 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
   for (let i = 1; i < plainKmTags.length; i++) {
     const prev = plainKmTags[i - 1];
     const cur = plainKmTags[i];
+    const sameRailOrBand =
+      prev.hostRailId && cur.hostRailId
+        ? prev.hostRailId === cur.hostRailId
+        : Math.abs(cur.y - prev.y) < Math.max(35 * scaleFactor, s1.measuredTrackGapY * 0.48);
+    if (!sameRailOrBand) continue;
     const dm = cur.absMeters! - prev.absMeters!;
-    if (Math.abs(dm) > 0 && Math.abs(dm) < 5000 && Math.abs(cur.y - prev.y) < 35 * scaleFactor) {
+    if (Math.abs(dm) > 0 && Math.abs(dm) < 5000) {
       if (dm > 0) incVotes++;
       else decVotes++;
     }
@@ -389,14 +466,26 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
       (/^\d{1,2}$/.test(c) &&
         (rfidGrid.queryRadius(t.x, t.y, 30 * localScale).some((rt) => rt.roleCode === 'S' && Math.hypot(rt.x - t.x, rt.y - t.y) <= 30 * localScale) ||
           textGrid.queryRadius(t.x, t.y, 28 * localScale).some((o) => o.clean.toUpperCase() === `${c.toUpperCase()}A`)));
+    const nearQuarterDome = quarterDomes.some(
+      (qd) => Math.hypot(qd.cx - t.x, qd.cy - t.y) <= Math.max(qd.size * 2.8, medianLampR * 10, 12 * localScale)
+    );
     const nearAnyCircle =
+      nearQuarterDome ||
       hasMultiLampOrStrongSignalNear ||
       circleAspects.some((ca) => Math.hypot(ca.x - t.x, ca.y - t.y) <= Math.max(16 * localScale, 12)) ||
       detectedCircles.some((dc) => Math.hypot(dc.x - t.x, dc.y - t.y) <= Math.max(16 * localScale, 12));
+    const matchesNearbyRfidNum = /^\d{1,4}$/i.test(c) && rfidGrid.queryRadius(t.x, t.y, Math.max(24 * localScale, 20)).some(
+      (rt) => rt.label.replace(/^R-/i, '').replace(/-F$/i, '').toUpperCase() === c.toUpperCase()
+    );
     const isPairedSwitchNum = isPairedSwitchLabel(c, t.x, t.y, t.id);
     const nearTurnout = isNearTurnoutJunction(t.x, t.y, 24 * Math.max(localScale, 0.7));
+    const isLargeUnpaired = /^\d{3}$/.test(c) && Number(c) >= 200 && !isPairedSwitchNum;
+    const isSigOcrNonAnchor = t.layer === 'SIG_OCR' && !t.id.includes('anc_pt_');
     const isBareTurnoutPoint =
       !isExplicitPoint &&
+      !isSigOcrNonAnchor &&
+      !matchesNearbyRfidNum &&
+      !isLargeUnpaired &&
       /^\d{1,3}[A-D]?$/i.test(c) &&
       !/(?:M|KM)$/i.test(c) &&
       !hasMultiLampOrStrongSignalNear &&

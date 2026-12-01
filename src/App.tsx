@@ -1108,19 +1108,6 @@ export default function App() {
             );
           })}
         </nav>
-
-        {/* Bottom Sidebar Collapse Action */}
-        <div className="p-3 border-t border-slate-800 shrink-0">
-          <button
-            type="button"
-            onClick={() => setIsSidebarCollapsed(true)}
-            className="w-full px-3 py-2 rounded-md text-xs font-medium flex items-center gap-2.5 text-slate-400 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer"
-            title="Hide Sidebar for wider workspace (Ctrl+B)"
-          >
-            <PanelLeftClose className="w-4 h-4 shrink-0" />
-            <span className="truncate">Hide Sidebar</span>
-          </button>
-        </div>
       </aside>
 
       {/* Main Content Shell */}

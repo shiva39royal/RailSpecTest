@@ -580,10 +580,21 @@ export async function runDynamicExtraction(
             }
           }
         }
+        if (targets.length >= 90) return;
+        if (
+          targets.some(
+            (ex) =>
+              Boolean(ex.allowPointsTcs) === allowPointsTcs &&
+              Math.hypot(ex.x - x, ex.y - y) <= Math.max(4, headH * 0.65)
+          )
+        ) {
+          return;
+        }
         targets.push({ id, x, y, minX, maxX, minY, maxY, allowPointsTcs, polylines });
       };
 
-      for (const s of unlabeledCandidates) {
+      const prioritizedUnlabeled = [...unlabeledCandidates].sort((a, b) => Number(Boolean(a.isShunt)) - Number(Boolean(b.isShunt)));
+      for (const s of prioritizedUnlabeled) {
         pushTarget(s.id, s.x, s.y, s.minX, s.maxX, s.minY, s.maxY, false);
       }
       for (const anc of anchorCandidates) {
@@ -601,26 +612,44 @@ export async function runDynamicExtraction(
               mode: req.drawing.format === 'PDF' ? 'pdf' : 'dwg',
               filePath: req.filePath,
               pageNum: targetPage,
+              boundsWidth: cadData.bounds.width,
+              boundsHeight: cadData.bounds.height,
               targets,
             })
           );
           const pythonBin = process.env.PYTHON_PATH || 'python';
-          await execFileAsync(pythonBin, [scriptPath, tmpIn, tmpOut], { timeout: 60000 });
+          await execFileAsync(pythonBin, [scriptPath, tmpIn, tmpOut], { timeout: 120000 });
           if (fs.existsSync(tmpOut)) {
-            const ocrMap: Record<string, Array<{ text: string; x: number; y: number }>> = JSON.parse(
+            const ocrMap: Record<string, Array<{ text: string; x: number; y: number; confidence?: number }>> = JSON.parse(
               fs.readFileSync(tmpOut, 'utf8')
             );
             let added = 0;
             for (const [tid, toks] of Object.entries(ocrMap)) {
+              const isShuntCrop = tid.startsWith('rev_sh_');
               for (let idx = 0; idx < toks.length; idx++) {
                 const tok = toks[idx];
+                const rawText = (tok.text || '').trim();
+                const normText = rawText.toUpperCase().replace(/^SH[-\s]?/, '');
+                const dupExisting = cadData.textAnnotations.some((nt) => {
+                  const nClean = nt.text.trim().toUpperCase().replace(/^SH[-\s]?/, '');
+                  return (
+                    (nt.text.trim().toUpperCase() === rawText.toUpperCase() || (nClean === normText && /^\d{1,3}[A-D]?$/i.test(nClean))) &&
+                    Math.hypot(nt.x - tok.x, nt.y - tok.y) <= (isShuntCrop ? 8 : 4)
+                  );
+                });
+                if (dupExisting) continue;
+                const finalTokText =
+                  isShuntCrop && /^\d{1,3}[A-D]?$/i.test(rawText)
+                    ? `SH${rawText.toUpperCase()}`
+                    : rawText;
                 cadData.textAnnotations.push({
                   id: `sig_ocr_${tid}_${idx}`,
-                  text: tok.text,
+                  text: finalTokText,
                   x: tok.x,
                   y: tok.y,
                   height: 1.4,
                   layer: 'SIG_OCR',
+                  confidence: tok.confidence,
                 });
                 added++;
               }

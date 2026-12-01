@@ -59,6 +59,7 @@ export interface DetectedRfidTag {
   directionResetNote?: string;
   isFoulingMark: boolean;
   isDotted: boolean;
+  hostRailId?: number;
   blockSource?: string;
 }
 
@@ -81,6 +82,8 @@ export interface DetectedSignal {
   signalType: string;
   footTag?: DetectedRfidTag;
   callingOnLabel?: string;
+  hostRailId?: number;
+  postFacing?: 'RIGHT' | 'LEFT';
   isDotted: boolean;
   isShunt: boolean;
   isCallingOn: boolean;
@@ -139,7 +142,31 @@ export interface CircleAspect {
   layer: string;
 }
 
+export interface QuarterDome {
+  cx: number;
+  cy: number;
+  size: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  cornerX?: number;
+  cornerY?: number;
+  dotCount: number;
+  blockSource?: string;
+  layer: string;
+}
+
+export interface PostStem {
+  x: number;
+  minY: number;
+  maxY: number;
+  midY: number;
+  len: number;
+}
+
 export interface TrackRail {
+  railId: number;
   y: number;
   minX: number;
   maxX: number;
@@ -203,13 +230,22 @@ export class SpatialGrid<T extends { x: number; y: number }> {
 }
 
 export function normalizeLineName(raw: string): string {
-  const clean = raw.replace(/\s+/g, ' ').trim().toUpperCase();
+  const clean = raw.replace(/[—–]+/g, '-').replace(/\s+/g, ' ').trim().toUpperCase();
   if (!clean) return 'MAIN LINE';
-  if (clean === 'DOWN MAIN LINE' || clean === 'DN MAIN LINE' || clean === 'DN MAIN' || clean === 'DOWN MAIN') {
+  if (/^(?:1\.?)?\s*(?:DOWN|DN)\s*MAIN(?:\s*LINE)?$/.test(clean)) {
     return 'DN MAIN LINE';
   }
-  if (clean === 'UP MAIN LINE' || clean === 'UP MAIN') {
+  if (/^(?:2\.?)?\s*UP\s*MAIN(?:\s*LINE)?$/.test(clean)) {
     return 'UP MAIN LINE';
+  }
+  if (/^MMTS\s+(?:DOWN|DN)(?:\s+MAIN)?(?:\s+LINE)?$/.test(clean) || /^MMTS\s+LINE[-\s]*2$/.test(clean)) {
+    return 'MMTS DOWN MAIN';
+  }
+  if (/^MMTS\s+UP(?:\s+MAIN)?(?:\s+LINE)?$/.test(clean) || /^MMTS\s+LINE[-\s]*1$/.test(clean)) {
+    return 'MMTS UP MAIN';
+  }
+  if (/^(?:COMMON|COMM)\s*LOOP(?:\s*LINE)?$/.test(clean) || /^LOOP\s*LINE$/.test(clean)) {
+    return 'COMMON LOOP LINE';
   }
   return clean;
 }

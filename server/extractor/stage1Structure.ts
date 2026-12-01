@@ -2,6 +2,8 @@ import type { CadDocumentData, CadPoint } from '../../src/types/project';
 import {
   type AnnotatedText,
   type CircleAspect,
+  type PostStem,
+  type QuarterDome,
   type StationAnchor,
   type TrackRail,
   type TriFeature,
@@ -36,13 +38,17 @@ export interface Stage1Structure {
   isInNonTrackZone: (px: number, py: number) => boolean;
   isNearDrawingNumber: (px: number, py: number) => boolean;
   detectedCircles: Array<{ x: number; y: number; r: number; blockSource?: string; layer: string }>;
+  smallDotCircles: Array<{ x: number; y: number; r: number; blockSource?: string; layer: string }>;
   circleAspects: CircleAspect[];
   signalClusters: CircleAspect[][];
-  quarterDomes: Array<{ cx: number; cy: number; size: number }>;
+  quarterDomes: QuarterDome[];
+  postStems: PostStem[];
   lineLabels: AnnotatedText[];
   trackRails: TrackRail[];
   namedTrackRails: TrackRail[];
   measuredTrackGapY: number;
+  localGapY: (x: number, y: number) => number;
+  findHostRail: (x: number, y: number, blockSource?: string) => TrackRail | undefined;
   findNearestLine: (x: number, y: number, blockSource?: string) => string;
   marginArrowVotes: Map<string, { right: number; left: number }>;
 }
@@ -259,19 +265,38 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
   // -------------------------------------------------------------------------
   // 1. Detect Directional RFID Triangles & Diagonal Turnout Junctions
   // -------------------------------------------------------------------------
-  const triangles: TriFeature[] = [];
+  let triangles: TriFeature[] = [];
   for (const e of cad.entities) {
+    if (e.blockSource === 'PDF_QUARTER_DOME') continue;
     if (
       (e.type === 'LWPOLYLINE' || e.type === 'POLYLINE' || e.type === 'SOLID') &&
       e.points &&
       e.points.length >= 3 &&
-      e.points.length <= 5
+      e.points.length <= 6
     ) {
       const uniq: CadPoint[] = [];
       for (const p of e.points) {
         if (!uniq.some((u) => Math.hypot(u.x - p.x, u.y - p.y) < 1e-3)) uniq.push(p);
       }
       if (uniq.length !== 3) continue;
+
+      // Reject unclosed 2-leg orthogonal L-corners (e.g. Shunt Quarter-Dome straight legs)
+      const isClosedLoop =
+        e.type === 'SOLID' ||
+        e.points.length >= 4 && Math.hypot(e.points[0].x - e.points[e.points.length - 1].x, e.points[0].y - e.points[e.points.length - 1].y) <= 0.35;
+      if (!isClosedLoop && e.points.length === 3) {
+        const ax = e.points[1].x - e.points[0].x;
+        const ay = e.points[1].y - e.points[0].y;
+        const bx = e.points[2].x - e.points[1].x;
+        const by = e.points[2].y - e.points[1].y;
+        const la = Math.hypot(ax, ay);
+        const lb = Math.hypot(bx, by);
+        const legOrthoA = Math.abs(ax) <= 0.35 || Math.abs(ay) <= 0.35;
+        const legOrthoB = Math.abs(bx) <= 0.35 || Math.abs(by) <= 0.35;
+        const dotNorm = la > 0 && lb > 0 ? Math.abs(ax * bx + ay * by) / (la * lb) : 1;
+        if (legOrthoA && legOrthoB && dotNorm <= 0.25) continue;
+      }
+
       const d01 = Math.hypot(uniq[0].x - uniq[1].x, uniq[0].y - uniq[1].y);
       const d12 = Math.hypot(uniq[1].x - uniq[2].x, uniq[1].y - uniq[2].y);
       const d20 = Math.hypot(uniq[2].x - uniq[0].x, uniq[2].y - uniq[0].y);
@@ -281,27 +306,51 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
 
       const cx = (uniq[0].x + uniq[1].x + uniq[2].x) / 3;
       const cy = (uniq[0].y + uniq[1].y + uniq[2].y) / 3;
-      let apex = uniq[0];
-      let maxDx = Math.abs(uniq[0].x - cx);
-      for (let i = 1; i < 3; i++) {
-        const dx = Math.abs(uniq[i].x - cx);
-        if (dx > maxDx) {
-          maxDx = dx;
-          apex = uniq[i];
+      const pairs: Array<[number, number, number]> = [
+        [0, 1, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+      ];
+      // Prefer identifying a vertical/near-vertical base edge so skewed arrowheads never flip
+      let apex: CadPoint | null = null;
+      let baseMidX = cx;
+      for (const [ia, ib, ic] of pairs) {
+        const a = uniq[ia], b = uniq[ib], c = uniq[ic];
+        const edgeDx = Math.abs(a.x - b.x);
+        const edgeDy = Math.abs(a.y - b.y);
+        if (edgeDx <= Math.max(0.35, maxEdge * 0.14) && edgeDy >= maxEdge * 0.38) {
+          baseMidX = (a.x + b.x) * 0.5;
+          if (Math.abs(c.x - baseMidX) >= maxEdge * 0.28) {
+            apex = c;
+            break;
+          }
         }
       }
-      if (maxDx < maxEdge * 0.18) continue;
+      if (!apex) {
+        apex = uniq[0];
+        let maxDx = Math.abs(uniq[0].x - cx);
+        for (let i = 1; i < 3; i++) {
+          const dx = Math.abs(uniq[i].x - cx);
+          if (dx > maxDx) {
+            maxDx = dx;
+            apex = uniq[i];
+          }
+        }
+        baseMidX = cx;
+        if (maxDx < maxEdge * 0.18) continue;
+      }
+
       triangles.push({
         cx,
         cy,
-        facing: apex.x > cx ? 'RIGHT' : 'LEFT',
+        facing: apex.x > baseMidX ? 'RIGHT' : 'LEFT',
         size: maxEdge,
         layer: e.layer,
         blockSource: e.blockSource,
       });
     }
   }
-  const triGrid = new SpatialGrid(
+  let triGrid = new SpatialGrid(
     triangles.map((tri) => ({ ...tri, x: tri.cx, y: tri.cy })),
     Math.max(40, Math.max(effectiveHeight * 0.15, 80))
   );
@@ -345,26 +394,26 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     );
 
   // -------------------------------------------------------------------------
-  // 2. Non-Track Zoning, Prose Exclusion & Active Track Rail Floor
+  // 2. Non-Track Zoning, Structural Table Exclusion & Active Track Rail Floor
   // -------------------------------------------------------------------------
-  const rawRailYs: number[] = [];
-  const minPreRailLen = Math.max(effectiveWidth * 0.08, 40);
+  const horizSegsAll: Array<{ y: number; x1: number; x2: number; len: number }> = [];
+  const vertSegsAll: Array<{ x: number; minY: number; maxY: number; len: number }> = [];
+  const minAnyHorizLen = Math.max(18 * scaleFactor, effectiveWidth * 0.025);
+  const minVertDividerLen = Math.max(6 * scaleFactor, 4);
+  const maxVertDividerLen = effectiveHeight * 0.48;
   for (const e of cad.entities) {
     if ((e.type === 'LINE' || e.type === 'LWPOLYLINE' || e.type === 'POLYLINE') && e.points && e.points.length >= 2) {
       for (let i = 0; i < e.points.length - 1; i++) {
         const p1 = e.points[i];
         const p2 = e.points[i + 1];
-        if (Math.abs(p2.y - p1.y) <= 0.45 && Math.abs(p2.x - p1.x) >= minPreRailLen) {
-          rawRailYs.push((p1.y + p2.y) * 0.5);
+        const dx = Math.abs(p2.x - p1.x);
+        const dy = Math.abs(p2.y - p1.y);
+        if (dy <= 0.45 && dx >= minAnyHorizLen) {
+          horizSegsAll.push({ y: (p1.y + p2.y) * 0.5, x1: Math.min(p1.x, p2.x), x2: Math.max(p1.x, p2.x), len: dx });
+        } else if (dx <= 0.45 && dy >= minVertDividerLen && dy <= maxVertDividerLen) {
+          vertSegsAll.push({ x: (p1.x + p2.x) * 0.5, minY: Math.min(p1.y, p2.y), maxY: Math.max(p1.y, p2.y), len: dy });
         }
       }
-    }
-  }
-  rawRailYs.sort((a, b) => a - b);
-  const longRailYsPre: number[] = [];
-  for (const y of rawRailYs) {
-    if (longRailYsPre.length === 0 || Math.abs(y - longRailYsPre[longRailYsPre.length - 1]) > 1.2) {
-      longRailYsPre.push(y);
     }
   }
 
@@ -383,14 +432,127 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     return false;
   };
 
+  // Detect framed/tabular revision, signature, legend & RFID-allotment grids in any 2D region
+  const tableKeywordRe =
+    /\b(?:DATE|ALT\.?\s*NO|DESCRIPTION|OF\s+CHANGE|ALLOT(?:T)?ED|SPARE|BOARDER\s+LINE|PREPARED\s*BY|CHECKED\s*BY|APPROVED\s*BY|DRAWN\s*BY|VERIFIED\s*BY|REVISION|REV\.?\s*NO|VERSION|NOT\s+DRAWN\s+TO\s+SCALE|SIGNAL\s*&\s*TELECOMM|SHIFTED\s+FROM|REMOVED\s+SIGNAL|ADDED\s+\d+\s+MORE|ADDED\s+EXIT|MANDATORY\s+ZONE|REF\.?\s*SIP|LEGEND\s*:?|NOTES?\s*:?|S\.?\s*C\.?\s*RLY|DRAWN|CHECKED|APPROVED|PREPARED)\b/i;
+
+  const vertGrid = new SpatialGrid(
+    vertSegsAll.map((v) => ({ ...v, y: (v.minY + v.maxY) * 0.5 })),
+    Math.max(40, 60 * scaleFactor)
+  );
+  const triGridRaw = new SpatialGrid(
+    triangles.map((tri) => ({ ...tri, x: tri.cx, y: tri.cy })),
+    Math.max(40, 60 * scaleFactor)
+  );
+
+  // Merge colinear/overlapping horizontal segments into distinct row spans for table-grid detection
+  const sortedHForGrid = [...horizSegsAll]
+    .filter((h) => h.len < effectiveWidth * 0.94 && h.len >= Math.max(25 * scaleFactor, 24))
+    .sort((a, b) => a.y - b.y || a.x1 - b.x1);
+  const tableCandidateRows: Array<{ y: number; x1: number; x2: number; hasTableWords: boolean; vertBridgeCount: number; triCount: number }> = [];
+  for (const h of sortedHForGrid) {
+    const bandHalfY = Math.max(16 * scaleFactor, 14);
+    const wordsInBand = textGrid
+      .queryBox(h.x1 - 4 * scaleFactor, h.y - bandHalfY, h.x2 + 4 * scaleFactor, h.y + bandHalfY)
+      .filter((t) => t.x >= h.x1 - 4 * scaleFactor && t.x <= h.x2 + 4 * scaleFactor && Math.abs(t.y - h.y) <= bandHalfY);
+    const kwHits = wordsInBand.filter((t) => tableKeywordRe.test(t.clean) || isProseNoteText(t.clean)).length;
+    const standaloneRfidWords = wordsInBand.filter((t) => /^R[-–]?\d+/i.test(t.clean.trim())).length;
+    const triNearRow = triGridRaw
+      .queryBox(h.x1, h.y - 6 * scaleFactor, h.x2, h.y + 6 * scaleFactor)
+      .filter((tr) => tr.cx >= h.x1 && tr.cx <= h.x2 && Math.abs(tr.cy - h.y) <= 5 * scaleFactor).length;
+    const bridgedVertXs = new Set<number>();
+    for (const v of vertGrid.queryBox(h.x1 - 2, h.y - 40 * scaleFactor, h.x2 + 2, h.y + 40 * scaleFactor)) {
+      if (v.x >= h.x1 - 2 && v.x <= h.x2 + 2 && v.minY <= h.y + 2.0 && v.maxY >= h.y - 2.0 && v.len >= 12 * scaleFactor) {
+        bridgedVertXs.add(Math.round(v.x / 2));
+      }
+    }
+    const isRowTable =
+      (kwHits >= 2 && (triNearRow === 0 || standaloneRfidWords === 0)) ||
+      (kwHits >= 1 && bridgedVertXs.size >= 3 && triNearRow === 0);
+    if (isRowTable || (bridgedVertXs.size >= 4 && triNearRow === 0)) {
+      tableCandidateRows.push({
+        y: h.y,
+        x1: h.x1,
+        x2: h.x2,
+        hasTableWords: kwHits >= 1,
+        vertBridgeCount: bridgedVertXs.size,
+        triCount: triNearRow,
+      });
+    }
+  }
+
+  // Group vertically stacked table candidate rows with overlapping X intervals into 2D excludedTableBoxes
+  const excludedTableBoxes: Array<{ minX: number; minY: number; maxX: number; maxY: number }> = [];
+  const usedRowIdx = new Array(tableCandidateRows.length).fill(false);
+  for (let i = 0; i < tableCandidateRows.length; i++) {
+    if (usedRowIdx[i]) continue;
+    const seed = tableCandidateRows[i];
+    if (!seed.hasTableWords && seed.vertBridgeCount < 4) continue;
+    usedRowIdx[i] = true;
+    const stack = [seed];
+    let minX = seed.x1, maxX = seed.x2, minY = seed.y, maxY = seed.y;
+    let kwRows = seed.hasTableWords ? 1 : 0;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (let j = 0; j < tableCandidateRows.length; j++) {
+        if (usedRowIdx[j]) continue;
+        const r = tableCandidateRows[j];
+        const overlap = Math.min(maxX, r.x2) - Math.max(minX, r.x1);
+        const minSpan = Math.min(maxX - minX, r.x2 - r.x1);
+        if (overlap >= minSpan * 0.45 && r.y >= minY - 42 * scaleFactor && r.y <= maxY + 42 * scaleFactor) {
+          usedRowIdx[j] = true;
+          stack.push(r);
+          minX = Math.min(minX, r.x1);
+          maxX = Math.max(maxX, r.x2);
+          minY = Math.min(minY, r.y);
+          maxY = Math.max(maxY, r.y);
+          if (r.hasTableWords) kwRows++;
+          changed = true;
+        }
+      }
+    }
+    if (kwRows >= 1 && (stack.length >= 2 || maxY - minY >= 10 * scaleFactor)) {
+      excludedTableBoxes.push({
+        minX: minX - 6 * scaleFactor,
+        minY: minY - 12 * scaleFactor,
+        maxX: maxX + 6 * scaleFactor,
+        maxY: maxY + 10 * scaleFactor,
+      });
+    }
+  }
+
+  const isHorizInExcludedTable = (x1: number, x2: number, y: number): boolean => {
+    const span = Math.max(1e-3, x2 - x1);
+    for (const tb of excludedTableBoxes) {
+      if (y < tb.minY || y > tb.maxY) continue;
+      const ov = Math.min(x2, tb.maxX) - Math.max(x1, tb.minX);
+      if (ov >= span * 0.65) return true;
+    }
+    return false;
+  };
+
+  const rawRailYs: number[] = [];
+  const minPreRailLen = Math.max(effectiveWidth * 0.08, 40);
+  for (const h of horizSegsAll) {
+    if (h.len < minPreRailLen) continue;
+    if (isHorizInExcludedTable(h.x1, h.x2, h.y)) continue;
+    rawRailYs.push(h.y);
+  }
+  rawRailYs.sort((a, b) => a - b);
+  const longRailYsPre: number[] = [];
+  for (const y of rawRailYs) {
+    if (longRailYsPre.length === 0 || Math.abs(y - longRailYsPre[longRailYsPre.length - 1]) > 1.2) {
+      longRailYsPre.push(y);
+    }
+  }
+
   const lowerQuarterY = cad.bounds.minY + cad.bounds.height * 0.25;
-  let titleBlockMaxY = cad.bounds.minY + cad.bounds.height * (cad.bounds.height > 400 ? 0.16 : 0.12);
+  let titleBlockMaxY = cad.bounds.minY + cad.bounds.height * (cad.bounds.height > 400 ? 0.14 : 0.10);
   for (const t of allTexts) {
     if (
       t.y <= lowerQuarterY &&
-      /(?:REVISION|REV\.?NO|PREPARED\s*BY|CHECKED\s*BY|APPROVED\s*BY|LEGEND|NOTES?\s*:|ADDED\s+\d+\s+MORE\s+TAGS|SHIFTED\s+FROM|COMMUNICATION\s+MANDATORY\s+ZONE|DRG\.?\s*NO|SIGN\.|NAME\.)/i.test(
-        t.clean
-      )
+      /(?:PREPARED\s*BY|CHECKED\s*BY|APPROVED\s*BY|DRG\.?\s*NO|SIGN\.|NAME\.)/i.test(t.clean)
     ) {
       if (t.y + 6 * scaleFactor > titleBlockMaxY) {
         titleBlockMaxY = t.y + 6 * scaleFactor;
@@ -406,6 +568,7 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
   }
 
   const noteBoxZones: Array<{ minX: number; minY: number; maxX: number; maxY: number }> = [];
+  const titleBlockZones: Array<{ minX: number; minY: number; maxX: number; maxY: number }> = [...excludedTableBoxes];
   for (const t of allTexts) {
     if (/(?:^\s*NOTES?\s*[:.-]?$|\bLEGEND\s*[:.-]?$|\bREVISION\s*HISTORY)/i.test(t.clean)) {
       noteBoxZones.push({
@@ -416,9 +579,52 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
       });
     }
   }
+  // Detect structured Title/Signature corner block (CHECKED / DRAWN / REVISION / S.C.RLY.DRG / SIGNAL & TELECOMM)
+  const titleMarkers = allTexts.filter(
+    (t) =>
+      t.y <= cad.bounds.minY + cad.bounds.height * 0.38 &&
+      t.x >= cad.bounds.minX + cad.bounds.width * 0.48 &&
+      /(?:\bCHECKED\b|\bDRAWN\b|\bREVISION\b|\bS\.?C\.?RLY\.?DRG|\bSIGNAL\s*&\s*TELECOMM|\bREF:\s*SIG\.?PLAN|\bKAVACH\b|\bPREPARED\b)/i.test(
+        t.clean
+      )
+  );
+  if (titleMarkers.length >= 2) {
+    const minTMX = Math.min(...titleMarkers.map((t) => t.x));
+    const maxTMY = Math.max(...titleMarkers.map((t) => t.y));
+    const tPad = Math.max(scaleFactor, 1.0);
+    titleBlockZones.push({
+      minX: Math.max(cad.bounds.minX, minTMX - 180 * tPad),
+      minY: cad.bounds.minY,
+      maxX: cad.bounds.maxX,
+      maxY: Math.min(cad.bounds.minY + cad.bounds.height * 0.34, maxTMY + 26 * tPad),
+    });
+  }
+  // Detect Legend line-style box (e.g. "1.DN Main" + "2.UP Main" / "MMTS Down") in lower region
+  const legendMarkers = allTexts.filter(
+    (t) =>
+      t.y <= cad.bounds.minY + cad.bounds.height * 0.38 &&
+      /^(?:[12]\.\s*(?:DN|UP)\s*MAIN|LEGEND\s*[:.-]?)$/i.test(t.clean.trim())
+  );
+  if (legendMarkers.length >= 2) {
+    const minLX = Math.min(...legendMarkers.map((t) => t.x));
+    const maxLX = Math.max(...legendMarkers.map((t) => t.x));
+    const maxLY = Math.max(...legendMarkers.map((t) => t.y));
+    const lPad = Math.max(scaleFactor, 1.0);
+    titleBlockZones.push({
+      minX: Math.max(cad.bounds.minX, minLX - 260 * lPad),
+      minY: cad.bounds.minY,
+      maxX: Math.min(cad.bounds.maxX, maxLX + 240 * lPad),
+      maxY: Math.min(cad.bounds.minY + cad.bounds.height * 0.34, maxLY + 24 * lPad),
+    });
+  }
 
   const isInNonTrackZone = (px: number, py: number): boolean => {
     if (py <= titleBlockMaxY) return true;
+    for (const tz of titleBlockZones) {
+      if (px >= tz.minX && px <= tz.maxX && py >= tz.minY && py <= tz.maxY) {
+        return true;
+      }
+    }
     for (const nz of noteBoxZones) {
       if (px >= nz.minX && px <= nz.maxX && py >= nz.minY && py <= nz.maxY) {
         if (!activeTrackRailYs.some((ry) => Math.abs(ry - py) <= 4 * scaleFactor)) {
@@ -695,46 +901,63 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     circleAspects.push({ x: c.x, y: c.y, r: c.r, aspect, rawPattern, hasStrokes: true, blockSource: c.blockSource, layer: c.layer });
   }
 
-  const sortedRadii = circleAspects.map((ca) => ca.r).sort((a, b) => a - b);
-  const medianLampR = sortedRadii.length > 0 ? sortedRadii[Math.floor(sortedRadii.length / 2)] : 1.5;
-  const localScale = sortedRadii.length > 0 ? Math.max(0.45, Math.min(2.4, medianLampR / 1.5)) : scaleFactor;
-
-  const aspectGrid = new SpatialGrid(
-    circleAspects.map((ca, idx) => ({ ...ca, idx })),
-    Math.max(4, medianLampR * 5)
-  );
-  const visitedC = new Array(circleAspects.length).fill(false);
-  const signalClusters: CircleAspect[][] = [];
-  for (let i = 0; i < circleAspects.length; i++) {
-    if (visitedC[i]) continue;
-    const queue = [i];
-    visitedC[i] = true;
-    const grp: CircleAspect[] = [];
-    while (queue.length > 0) {
-      const idx = queue.shift()!;
-      const cur = circleAspects[idx];
-      grp.push(cur);
-      const maxR = Math.max(cur.r, medianLampR);
-      for (const other of aspectGrid.queryRadius(cur.x, cur.y, maxR * 4.2)) {
-        if (visitedC[other.idx]) continue;
-        const pairMaxR = Math.max(cur.r, other.r);
-        const dx = Math.abs(cur.x - other.x);
-        const dy = Math.abs(cur.y - other.y);
-        if (((dy <= pairMaxR * 1.4 && dx <= pairMaxR * 3.8) || (dx <= pairMaxR * 1.4 && dy <= pairMaxR * 3.8)) && grp.length < 6) {
-          visitedC[other.idx] = true;
-          queue.push(other.idx);
-        }
+  // Calibrate medianLampR predominantly from multi-lamp uniform-radius signal heads outside tables/legends
+  const activeCircleAspects = circleAspects.filter((ca) => !isInNonTrackZone(ca.x, ca.y));
+  const rawCaGrid = new SpatialGrid(activeCircleAspects, Math.max(8, 18 * scaleFactor));
+  const multiLampRadii: number[] = [];
+  for (const ca of activeCircleAspects) {
+    let hasNeighborLamp = false;
+    for (const nb of rawCaGrid.queryRadius(ca.x, ca.y, ca.r * 3.8)) {
+      if (nb === ca) continue;
+      const rMax = Math.max(ca.r, nb.r);
+      const rMin = Math.min(ca.r, nb.r);
+      if (rMin / Math.max(rMax, 1e-4) < 0.78) continue;
+      const dx = Math.abs(ca.x - nb.x);
+      const dy = Math.abs(ca.y - nb.y);
+      const dist = Math.hypot(dx, dy);
+      if (dist >= rMax * 1.4 && dist <= rMax * 3.4 && (dy <= rMax * 0.55 || dx <= rMax * 0.55)) {
+        hasNeighborLamp = true;
+        break;
       }
     }
-    if (grp.length >= 1 && grp.length <= 6) signalClusters.push(grp);
+    if (hasNeighborLamp) multiLampRadii.push(ca.r);
   }
+  const basisRadii = (multiLampRadii.length >= 4 ? multiLampRadii : activeCircleAspects.map((ca) => ca.r)).sort((a, b) => a - b);
+  const anchorPctIdx = multiLampRadii.length >= 4 ? Math.floor(basisRadii.length * 0.65) : Math.floor(basisRadii.length * 0.6);
+  const prelimMedR = basisRadii.length > 0 ? basisRadii[anchorPctIdx] : 1.5;
+  const mainRadii = basisRadii.filter((r) => r >= prelimMedR * 0.58 && r <= prelimMedR * 1.75);
+  const medianLampR = mainRadii.length > 0 ? mainRadii[Math.floor(mainRadii.length / 2)] : prelimMedR;
+  const localScale = basisRadii.length > 0 ? Math.max(0.45, Math.min(2.4, medianLampR / 1.5)) : scaleFactor;
 
-  const quarterDomes: Array<{ cx: number; cy: number; size: number }> = [];
+  const smallDotCircles = detectedCircles.filter(
+    (c) => c.r >= Math.max(0.15, medianLampR * 0.12) && c.r <= medianLampR * 0.55
+  );
+  const smallDotGrid = new SpatialGrid(smallDotCircles, Math.max(4, medianLampR * 5));
+
+  // Detect Shunt Position-Light Quarter-Domes dynamically relative to medianLampR (DWG + PDF)
+  const quarterDomes: QuarterDome[] = [];
+  const addQuarterDome = (qd: QuarterDome) => {
+    if (
+      quarterDomes.some(
+        (existing) => Math.hypot(existing.cx - qd.cx, existing.cy - qd.cy) <= Math.max(existing.size, qd.size) * 0.65
+      )
+    ) {
+      return;
+    }
+    quarterDomes.push(qd);
+  };
+
+  const reqDots = smallDotCircles.length >= 2;
+  const minDomeSpan = Math.max(1.1, medianLampR * 1.25);
+  const minRealDomeSpan = Math.max(minDomeSpan, medianLampR * 1.85);
+  const maxDomeSpan = Math.max(8.0, medianLampR * 6.0);
   for (const e of cad.entities) {
     if (
-      ((e.type === 'LWPOLYLINE' || e.type === 'POLYLINE') && e.points && e.points.length >= 3 && e.points.length <= 5) ||
-      (e.type === 'SPLINE' && e.points && e.points.length >= 6 && e.points.length <= 9)
+      e.blockSource === 'PDF_QUARTER_DOME' ||
+      ((e.type === 'LWPOLYLINE' || e.type === 'POLYLINE') && e.points && e.points.length >= 3 && e.points.length <= 8) ||
+      (e.type === 'SPLINE' && e.points && e.points.length >= 6 && e.points.length <= 12)
     ) {
+      if (!e.points || e.points.length < 3) continue;
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       for (const p of e.points) {
         if (p.x < minX) minX = p.x;
@@ -744,60 +967,315 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
       }
       const w = maxX - minX;
       const h = maxY - minY;
-      if (w >= 1.5 && w <= 16.0 && h >= 1.5 && h <= 16.0 && Math.abs(w - h) <= Math.max(w, h) * 0.3) {
-        quarterDomes.push({ cx: (minX + maxX) / 2, cy: (minY + maxY) / 2, size: (w + h) / 2 });
+      const maxDim = Math.max(w, h);
+      const minDim = Math.min(w, h);
+      if (maxDim < minRealDomeSpan || maxDim > maxDomeSpan || minDim / maxDim < 0.6) continue;
+      const cx = (minX + maxX) * 0.5;
+      const cy = (minY + maxY) * 0.5;
+      const enclosedDots = smallDotGrid
+        .queryBox(minX - 0.5, minY - 0.5, maxX + 0.5, maxY + 0.5)
+        .filter((d) => d.x >= minX && d.x <= maxX && d.y >= minY && d.y <= maxY);
+      if (reqDots && (enclosedDots.length < 1 || enclosedDots.length > 4)) continue;
+      if (!reqDots && e.blockSource !== 'PDF_QUARTER_DOME' && e.points.length > 5 && enclosedDots.length === 0) continue;
+      let cornerX: number | undefined;
+      let cornerY: number | undefined;
+      let bestDegDist = Infinity;
+      for (const pt of e.points) {
+        const edgeDist = Math.min(Math.abs(pt.x - minX), Math.abs(pt.x - maxX)) + Math.min(Math.abs(pt.y - minY), Math.abs(pt.y - maxY));
+        if (edgeDist < bestDegDist) {
+          bestDegDist = edgeDist;
+          cornerX = Math.abs(pt.x - minX) < Math.abs(pt.x - maxX) ? minX : maxX;
+          cornerY = Math.abs(pt.y - minY) < Math.abs(pt.y - maxY) ? minY : maxY;
+        }
+      }
+      addQuarterDome({
+        cx,
+        cy,
+        size: (w + h) * 0.5,
+        minX,
+        maxX,
+        minY,
+        maxY,
+        cornerX,
+        cornerY,
+        dotCount: enclosedDots.length,
+        blockSource: e.blockSource || 'QUARTER_DOME',
+        layer: e.layer,
+      });
+    }
+  }
+
+  // Also detect Quarter-Domes formed by 2 orthogonal LINE legs enclosing small position-light dot circles
+  const orthoCandidates = chordSegments.filter((s) => s.len >= minDomeSpan && s.len <= maxDomeSpan);
+  const orthoH: typeof orthoCandidates = [];
+  const orthoV: typeof orthoCandidates = [];
+  for (const s of orthoCandidates) {
+    const dx = Math.abs(s.x2 - s.x1);
+    const dy = Math.abs(s.y2 - s.y1);
+    if (dy <= s.len * 0.16) orthoH.push(s);
+    else if (dx <= s.len * 0.16) orthoV.push(s);
+  }
+  const orthoVGrid = new SpatialGrid(orthoV, Math.max(4, maxDomeSpan * 1.4));
+  for (const hs of orthoH) {
+    for (const vs of orthoVGrid.queryRadius(hs.mx, hs.my, maxDomeSpan * 1.4)) {
+      const pairTol = Math.max(0.4, medianLampR * 0.45);
+      const hEnds = [{ x: hs.x1, y: hs.y1 }, { x: hs.x2, y: hs.y2 }];
+      const vEnds = [{ x: vs.x1, y: vs.y1 }, { x: vs.x2, y: vs.y2 }];
+      let shared: CadPoint | null = null;
+      for (const he of hEnds) {
+        for (const ve of vEnds) {
+          if (Math.hypot(he.x - ve.x, he.y - ve.y) <= pairTol) {
+            shared = { x: (he.x + ve.x) * 0.5, y: (he.y + ve.y) * 0.5 };
+            break;
+          }
+        }
+        if (shared) break;
+      }
+      if (!shared) continue;
+      const ratioHV = Math.min(hs.len, vs.len) / Math.max(hs.len, vs.len);
+      if (ratioHV < 0.62) continue;
+      const minX = Math.min(hs.x1, hs.x2, vs.x1, vs.x2);
+      const maxX = Math.max(hs.x1, hs.x2, vs.x1, vs.x2);
+      const minY = Math.min(hs.y1, hs.y2, vs.y1, vs.y2);
+      const maxY = Math.max(hs.y1, hs.y2, vs.y1, vs.y2);
+      const enclosedDots = smallDotGrid
+        .queryBox(minX, minY, maxX, maxY)
+        .filter((d) => d.x >= minX && d.x <= maxX && d.y >= minY && d.y <= maxY);
+      if (enclosedDots.length >= 1 && enclosedDots.length <= 3) {
+        addQuarterDome({
+          cx: (minX + maxX) * 0.5,
+          cy: (minY + maxY) * 0.5,
+          size: (maxX - minX + (maxY - minY)) * 0.5,
+          minX,
+          maxX,
+          minY,
+          maxY,
+          cornerX: shared.x,
+          cornerY: shared.y,
+          dotCount: enclosedDots.length,
+          blockSource: 'CORNER_QUARTER_DOME',
+          layer: 'VECTOR',
+        });
       }
     }
   }
 
-  // -------------------------------------------------------------------------
-  // 4. Track Rails, Inter-Track Gap, Line Labels & Margin/Track Direction Arrows
-  // -------------------------------------------------------------------------
-  const lineLabels = allTexts.filter(
-    (t) =>
-      !isInNonTrackZone(t.x, t.y) &&
-      !isProseNoteText(t.clean) &&
-      /\b(UP|DN|DOWN|COMMON|COMM|GOODS|PASSENGER|LOOP|MAIN)\b.*\bLINE\b|\b(UP|DN|DOWN|COMMON|COMM)\s*[-]?\s*(MAIN|LOOP)\b|\bUP-COMM\s+LOOP-DN\b|\bLOOP\s*[-]?\s*\d+\b/i.test(
-        t.clean
-      ) &&
-      t.clean.length <= 36
-  );
-
-  const rawHorizSegs: Array<{ y: number; x1: number; x2: number }> = [];
-  const minTrackSegLen = Math.max(effectiveWidth * 0.04, 18 * localScale);
+  // Extract vertical signal mast stems near signal symbols
+  const postStems: PostStem[] = [];
+  const minStemLen = Math.max(1.5, medianLampR * 1.8);
+  const maxStemLen = Math.max(12.0, medianLampR * 14.0);
   for (const e of cad.entities) {
     if ((e.type === 'LINE' || e.type === 'LWPOLYLINE' || e.type === 'POLYLINE') && e.points && e.points.length >= 2) {
       for (let i = 0; i < e.points.length - 1; i++) {
         const p1 = e.points[i];
         const p2 = e.points[i + 1];
-        if (Math.abs(p2.y - p1.y) <= 0.45 && Math.abs(p2.x - p1.x) >= minTrackSegLen) {
-          rawHorizSegs.push({ y: (p1.y + p2.y) * 0.5, x1: Math.min(p1.x, p2.x), x2: Math.max(p1.x, p2.x) });
+        const dx = Math.abs(p2.x - p1.x);
+        const dy = Math.abs(p2.y - p1.y);
+        if (dx <= Math.max(0.35, medianLampR * 0.25) && dy >= minStemLen && dy <= maxStemLen) {
+          const minY = Math.min(p1.y, p2.y);
+          const maxY = Math.max(p1.y, p2.y);
+          postStems.push({ x: (p1.x + p2.x) * 0.5, minY, maxY, midY: (minY + maxY) * 0.5, len: dy });
         }
       }
     }
   }
+
+  // Post-calibration cleanup: strip table-zone triangles, Quarter-Dome impostors, and sub-lamp glyph noise
+  const minRfidTriEdge = Math.max(medianLampR * 1.45, 2.2 * scaleFactor);
+  const fullSizedTris = triangles.filter(
+    (tr) =>
+      !isInNonTrackZone(tr.cx, tr.cy) &&
+      tr.size >= minRfidTriEdge &&
+      !quarterDomes.some(
+        (qd) => tr.cx >= qd.minX - 1.5 && tr.cx <= qd.maxX + 1.5 && tr.cy >= qd.minY - 1.5 && tr.cy <= qd.maxY + 1.5
+      )
+  );
+  if (fullSizedTris.length >= 4) {
+    triangles = fullSizedTris;
+  } else {
+    triangles = triangles.filter(
+      (tr) =>
+        !isInNonTrackZone(tr.cx, tr.cy) &&
+        !quarterDomes.some(
+          (qd) => tr.cx >= qd.minX - 1.5 && tr.cx <= qd.maxX + 1.5 && tr.cy >= qd.minY - 1.5 && tr.cy <= qd.maxY + 1.5
+        )
+    );
+  }
+  triGrid = new SpatialGrid(
+    triangles.map((tri) => ({ ...tri, x: tri.cx, y: tri.cy })),
+    Math.max(40, Math.max(effectiveHeight * 0.15, 80))
+  );
+
+  // Restrict main signal head clusters to uniform main lamp radii outside Quarter-Domes & tables
+  const mainCircleAspects = circleAspects.filter((ca) => {
+    if (isInNonTrackZone(ca.x, ca.y)) return false;
+    if (ca.r < medianLampR * 0.58 || ca.r > medianLampR * 1.75) return false;
+    const inDome = quarterDomes.some(
+      (qd) => ca.x >= qd.minX && ca.x <= qd.maxX && ca.y >= qd.minY && ca.y <= qd.maxY
+    );
+    return !inDome;
+  });
+
+  const aspectGrid = new SpatialGrid(
+    mainCircleAspects.map((ca, idx) => ({ ...ca, idx })),
+    Math.max(4, medianLampR * 5)
+  );
+  const visitedC = new Array(mainCircleAspects.length).fill(false);
+  const signalClusters: CircleAspect[][] = [];
+  for (let i = 0; i < mainCircleAspects.length; i++) {
+    if (visitedC[i]) continue;
+    const queue = [i];
+    visitedC[i] = true;
+    const grp: CircleAspect[] = [];
+    while (queue.length > 0) {
+      const idx = queue.shift()!;
+      const cur = mainCircleAspects[idx];
+      grp.push(cur);
+      const maxR = Math.max(cur.r, medianLampR);
+      for (const other of aspectGrid.queryRadius(cur.x, cur.y, maxR * 3.8)) {
+        if (visitedC[other.idx]) continue;
+        const pairMaxR = Math.max(cur.r, other.r);
+        const dx = Math.abs(cur.x - other.x);
+        const dy = Math.abs(cur.y - other.y);
+        if (((dy <= pairMaxR * 1.2 && dx <= pairMaxR * 3.4) || (dx <= pairMaxR * 1.2 && dy <= pairMaxR * 3.4)) && grp.length < 6) {
+          visitedC[other.idx] = true;
+          queue.push(other.idx);
+        }
+      }
+    }
+    if (grp.length >= 1 && grp.length <= 6) signalClusters.push(grp);
+  }
+
+  // -------------------------------------------------------------------------
+  // 4. Word-Merged Line Labels, Arbitrary Track Rails, Local Gap & Arrows
+  // -------------------------------------------------------------------------
+  const lineKeywordRe = /^(?:UP|DN|DOWN|MMTS|COMM|COMMON|GOODS|PASSENGER|LOOP|MAIN|LINE(?:[-—]?\d+)?|SIDING|BYPASS|1\.?DN|2\.?UP)$/i;
+  const fullLinePhraseRe = /\b(?:UP|DN|DOWN|COMMON|COMM|GOODS|PASSENGER|LOOP|MAIN|MMTS)\b.*\b(?:LINE|MAIN|LOOP|LINE[-—]?\d+)\b|\b(?:UP|DN|DOWN|COMMON|COMM)\s*[-]?\s*(?:MAIN|LOOP)\b|\bMMTS\s+(?:UP|DN|DOWN|LINE[-—]?\d+)\b|\bLOOP\s*[-]?\s*\d+\b/i;
+
+  const lineLabels: AnnotatedText[] = allTexts.filter(
+    (t) =>
+      !isInNonTrackZone(t.x, t.y) &&
+      !isProseNoteText(t.clean) &&
+      t.clean.length <= 36 &&
+      fullLinePhraseRe.test(t.clean)
+  );
+
+  // Assemble horizontally adjacent word-split track labels (e.g. PDF "MMTS" + "UP" + "MAIN", "LOOP" + "LINE")
+  const wordLineTokens = allTexts
+    .filter(
+      (t) =>
+        !isInNonTrackZone(t.x, t.y) &&
+        !isProseNoteText(t.clean) &&
+        t.clean.length <= 20 &&
+        lineKeywordRe.test(t.clean.trim())
+    )
+    .sort((a, b) => a.y - b.y || a.x - b.x);
+  const usedPhraseTok = new Set<string>();
+  for (let i = 0; i < wordLineTokens.length; i++) {
+    const start = wordLineTokens[i];
+    if (usedPhraseTok.has(start.id)) continue;
+    const seq = [start];
+    let cur = start;
+    for (let j = i + 1; j < wordLineTokens.length && seq.length < 4; j++) {
+      const cand = wordLineTokens[j];
+      if (usedPhraseTok.has(cand.id)) continue;
+      const curH = cur.height ?? 3;
+      const candH = cand.height ?? 3;
+      const dyTol = Math.max(2.2, Math.max(curH, candH) * 0.9, localScale * 1.4);
+      if (Math.abs(cand.y - cur.y) > dyTol) continue;
+      const charW = Math.max(2.5, Math.max(curH, candH) * 0.85, 3.2 * localScale);
+      const estWidth = (cur.clean.length + 1) * charW;
+      const dx = cand.x - cur.x;
+      if (dx > 0 && dx <= Math.max(18 * localScale, estWidth * 1.6)) {
+        seq.push(cand);
+        cur = cand;
+      }
+    }
+    if (seq.length >= 2) {
+      const phrase = seq.map((w) => w.clean.trim()).join(' ');
+      if (fullLinePhraseRe.test(phrase) && phrase.length <= 36) {
+        for (const w of seq) usedPhraseTok.add(w.id);
+        const avgX = seq.reduce((acc, w) => acc + w.x, 0) / seq.length;
+        const avgY = seq.reduce((acc, w) => acc + w.y, 0) / seq.length;
+        const maxH = Math.max(...seq.map((w) => w.height ?? 3));
+        if (!lineLabels.some((ex) => Math.hypot(ex.x - avgX, ex.y - avgY) <= 12 * localScale && normalizeLineName(ex.clean) === normalizeLineName(phrase))) {
+          lineLabels.push({
+            id: `phrase_${lineLabels.length + 1}`,
+            text: phrase,
+            clean: phrase,
+            x: avgX,
+            y: avgY,
+            height: maxH,
+            layer: start.layer,
+            blockSource: start.blockSource,
+          });
+        }
+      }
+    }
+  }
+
+  const rawHorizSegs: Array<{ y: number; x1: number; x2: number }> = [];
+  const minTrackSegLen = Math.max(effectiveWidth * 0.04, 16 * Math.max(localScale, medianLampR * 0.7));
+  for (const h of horizSegsAll) {
+    if (h.len < minTrackSegLen) continue;
+    if (isHorizInExcludedTable(h.x1, h.x2, h.y)) continue;
+    // Skip outer drawing-frame border lines that carry zero track features (RFID / signal clusters)
+    if (h.len >= effectiveWidth * 0.88 && (h.y <= effMinY + effectiveHeight * 0.08 || h.y >= effMaxY - effectiveHeight * 0.08)) {
+      const hasTrackFeatureNear =
+        triGrid.queryBox(h.x1, h.y - 16 * localScale, h.x2, h.y + 16 * localScale).some((tr) => Math.abs(tr.cy - h.y) <= 14 * localScale) ||
+        textGrid
+          .queryBox(h.x1, h.y - 18 * localScale, h.x2, h.y + 18 * localScale)
+          .some((t) => /^R[-–]?\d+/i.test(t.clean) && Math.abs(t.y - h.y) <= 16 * localScale);
+      if (!hasTrackFeatureNear) continue;
+    }
+    rawHorizSegs.push({ y: h.y, x1: h.x1, x2: h.x2 });
+  }
   rawHorizSegs.sort((a, b) => a.y - b.y);
-  const trackRails: TrackRail[] = [];
+  const thinRails: Array<{ y: number; minX: number; maxX: number }> = [];
   for (const seg of rawHorizSegs) {
     if (seg.y <= titleBlockMaxY) continue;
-    const prev = trackRails[trackRails.length - 1];
-    if (prev && Math.abs(prev.y - seg.y) <= Math.max(1.2, 1.5 * localScale)) {
+    if (isInNonTrackZone((seg.x1 + seg.x2) * 0.5, seg.y)) continue;
+    const prev = thinRails[thinRails.length - 1];
+    if (prev && Math.abs(prev.y - seg.y) <= Math.max(1.2, medianLampR * 1.1)) {
       prev.y = (prev.y + seg.y) * 0.5;
       prev.minX = Math.min(prev.minX, seg.x1);
       prev.maxX = Math.max(prev.maxX, seg.x2);
     } else {
-      trackRails.push({ y: seg.y, minX: seg.x1, maxX: seg.x2 });
+      thinRails.push({ y: seg.y, minX: seg.x1, maxX: seg.x2 });
     }
   }
+
+  // Merge double-line track ribbons (closely parallel rails overlapping horizontally) into single centerlines
+  const trackRails: TrackRail[] = [];
+  const maxRibbonThickness = Math.max(3.2 * localScale, medianLampR * 4.5);
+  for (const tr of thinRails) {
+    const prev = trackRails[trackRails.length - 1];
+    if (prev) {
+      const gapY = tr.y - prev.y;
+      const overlap = Math.min(prev.maxX, tr.maxX) - Math.max(prev.minX, tr.minX);
+      const minSpan = Math.min(prev.maxX - prev.minX, tr.maxX - tr.minX);
+      if (gapY <= maxRibbonThickness && overlap >= minSpan * 0.45) {
+        prev.y = (prev.y + tr.y) * 0.5;
+        prev.minX = Math.min(prev.minX, tr.minX);
+        prev.maxX = Math.max(prev.maxX, tr.maxX);
+        continue;
+      }
+    }
+    trackRails.push({ railId: trackRails.length + 1, y: tr.y, minX: tr.minX, maxX: tr.maxX });
+  }
+
+  const minMajorSpan = Math.max(effectiveWidth * 0.11, medianLampR * 45, 70 * localScale);
+  const majorTrackRails = trackRails.filter((r) => r.maxX - r.minX >= minMajorSpan);
+  const spacingRails = majorTrackRails.length >= 2 ? majorTrackRails : trackRails;
+
   const rawGaps: number[] = [];
-  for (let i = 1; i < trackRails.length; i++) {
-    const gap = trackRails[i].y - trackRails[i - 1].y;
-    if (gap >= Math.max(4, 5 * localScale) && gap <= effectiveHeight * 0.45) {
+  for (let i = 1; i < spacingRails.length; i++) {
+    const gap = spacingRails[i].y - spacingRails[i - 1].y;
+    if (gap >= Math.max(4, medianLampR * 3.5) && gap <= effectiveHeight * 0.45) {
       rawGaps.push(gap);
     }
   }
-  // Filter out narrow parallel rail pairs of the same track before computing inter-track spacing
-  const significantGaps = rawGaps.filter((g) => g >= Math.max(12 * scaleFactor, effectiveHeight * 0.04));
+  const significantGaps = rawGaps.filter((g) => g >= Math.max(10 * localScale, effectiveHeight * 0.035));
   const railGaps = significantGaps.length >= 2 ? significantGaps : rawGaps;
   railGaps.sort((a, b) => a - b);
   const measuredTrackGapY =
@@ -805,9 +1283,44 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
       ? Math.max(8 * localScale, railGaps[Math.floor(railGaps.length * 0.5)])
       : Math.max(14, effectiveHeight * 0.08);
 
+  const localGapY = (px: number, py: number): number => {
+    const padX = Math.max(40, 20 * localScale);
+    const nearbyYs = spacingRails
+      .filter((r) => px >= r.minX - padX && px <= r.maxX + padX)
+      .map((r) => r.y);
+    if (nearbyYs.length < 2) return measuredTrackGapY;
+    const tolOnRail = Math.max(4, medianLampR * 1.5);
+    let below = -Infinity;
+    let above = Infinity;
+    for (let i = 0; i < nearbyYs.length; i++) {
+      const ry = nearbyYs[i];
+      if (ry <= py - tolOnRail && ry > below) below = ry;
+      if (ry >= py + tolOnRail && ry < above) above = ry;
+    }
+    const onRail = nearbyYs.find((ry) => Math.abs(ry - py) < tolOnRail);
+    if (onRail !== undefined) {
+      const gapA = Number.isFinite(above) ? above - onRail : Infinity;
+      const gapB = Number.isFinite(below) ? onRail - below : Infinity;
+      const g = Math.min(gapA, gapB);
+      if (Number.isFinite(g) && g >= Math.max(10, medianLampR * 4.5) && g <= effectiveHeight * 0.45) {
+        return g;
+      }
+    } else if (Number.isFinite(below) && Number.isFinite(above)) {
+      const corridorGap = above - below;
+      if (corridorGap >= Math.max(10, medianLampR * 4.5) && corridorGap <= effectiveHeight * 0.45) {
+        return corridorGap;
+      }
+    }
+    return measuredTrackGapY;
+  };
+
   for (const rail of trackRails) {
     const ll = lineLabels
-      .filter((t) => Math.abs(t.y - rail.y) <= measuredTrackGapY * 0.45 && t.x >= rail.minX - 60 && t.x <= rail.maxX + 60)
+      .filter((t) => {
+        if (t.x < rail.minX - 60 * localScale || t.x > rail.maxX + 60 * localScale) return false;
+        const gAtLbl = localGapY(t.x, rail.y);
+        return Math.abs(t.y - rail.y) <= gAtLbl * 0.52;
+      })
       .sort((a, b) => Math.abs(a.y - rail.y) - Math.abs(b.y - rail.y))[0];
     if (ll) rail.lineName = normalizeLineName(ll.clean);
   }
@@ -827,7 +1340,6 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     if (n1 < 12 || n1 > 55) continue;
     for (const s2 of chevGrid.queryRadius(s1.mx, s1.my, 10 * localScale)) {
       if (s2 === s1) continue;
-      // Two angled barbs meeting at a sharp tip (xTip, yTip)
       const pairs: Array<[CadPoint, CadPoint, CadPoint]> = [
         [{ x: s1.x1, y: s1.y1 }, { x: s2.x1, y: s2.y1 }, { x: s1.x2, y: s1.y2 }],
         [{ x: s1.x1, y: s1.y1 }, { x: s2.x2, y: s2.y2 }, { x: s1.x2, y: s1.y2 }],
@@ -856,32 +1368,50 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     else v.left += weight;
     marginArrowVotes.set(lineKey, v);
   };
-  for (const lt of allTexts) {
-    if (!/^(?:UP|DN|DOWN|UP\s+MAIN|DN\s+MAIN|DOWN\s+MAIN|MMTS\s+UP\s+MAIN|MMTS\s+DOWN\s+MAIN)$/i.test(lt.clean)) {
-      continue;
-    }
-    const lineKey = /^(?:UP|UP\s+MAIN)$/i.test(lt.clean)
-      ? 'UP MAIN LINE'
-      : /^(?:DN|DOWN|DN\s+MAIN|DOWN\s+MAIN)$/i.test(lt.clean)
-        ? 'DN MAIN LINE'
-        : normalizeLineName(lt.clean);
-    for (const af of arrowGrid.queryRadius(lt.x, lt.y, 26 * scaleFactor)) {
-      if (Math.abs(af.y - lt.y) <= 12 * scaleFactor) {
-        addMarginVote(lineKey, af.facing, 2);
+  const marginCandidates = [...lineLabels, ...allTexts.filter((t) => /^(?:UP|DN|DOWN)$/i.test(t.clean))];
+  for (const lt of marginCandidates) {
+    const normL = normalizeLineName(lt.clean === 'UP' ? 'UP MAIN' : /^(?:DN|DOWN)$/i.test(lt.clean) ? 'DN MAIN' : lt.clean);
+    const gY = localGapY(lt.x, lt.y);
+    const maxDy = Math.max(6 * localScale, gY * 0.34);
+    const maxDx = Math.max(24, medianLampR * 14);
+    for (const af of arrowGrid.queryBox(lt.x - maxDx, lt.y - maxDy, lt.x + maxDx, lt.y + maxDy)) {
+      if (Math.abs(af.y - lt.y) <= maxDy && Math.abs(af.x - lt.x) <= maxDx) {
+        addMarginVote(normL, af.facing, 2);
       }
     }
   }
 
+  const findHostRail = (x: number, y: number, blockSource?: string): TrackRail | undefined => {
+    const blkUpper = (blockSource || '').toUpperCase();
+    const gY = localGapY(x, y);
+    const maxVertical = Math.max(12 * localScale, gY * 0.65);
+    const overlappingAll = trackRails.filter(
+      (r) => x >= r.minX - 60 * localScale && x <= r.maxX + 60 * localScale && Math.abs(r.y - y) <= maxVertical
+    );
+    const overlappingMajor = overlappingAll.filter((r) => r.maxX - r.minX >= minMajorSpan);
+    const overlapping = overlappingMajor.length > 0 ? overlappingMajor : overlappingAll;
+    if (overlapping.length > 0) {
+      if (blkUpper.includes('LOOP')) {
+        const loopRail = overlapping
+          .filter((r) => (r.lineName || '').includes('LOOP'))
+          .sort((a, b) => Math.abs(a.y - y) - Math.abs(b.y - y))[0];
+        if (loopRail) return loopRail;
+      }
+      return overlapping.sort((a, b) => Math.abs(a.y - y) - Math.abs(b.y - y))[0];
+    }
+    return undefined;
+  };
+
   const findNearestLine = (x: number, y: number, blockSource?: string): string => {
     const blkUpper = (blockSource || '').toUpperCase();
-    const matchingRail = namedTrackRails
-      .filter((r) => x >= r.minX - 60 * localScale && x <= r.maxX + 60 * localScale && Math.abs(r.y - y) <= measuredTrackGapY * 0.48)
-      .sort((a, b) => Math.abs(a.y - y) - Math.abs(b.y - y))[0];
-    let best = matchingRail?.lineName || '';
+    const host = findHostRail(x, y, blockSource);
+    let best = host?.lineName || '';
     if (!best) {
+      const gY = localGapY(x, y);
       let bestScore = Infinity;
       for (const ll of lineLabels) {
         const dy = Math.abs(ll.y - y);
+        if (dy > gY * 0.85) continue;
         const dx = Math.abs(ll.x - x);
         const score = dy * 8 + dx;
         if (score < bestScore) {
@@ -890,7 +1420,7 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
         }
       }
     }
-    const normalized = normalizeLineName(best || 'MAIN LINE');
+    const normalized = normalizeLineName(best || (host ? `TRACK_${host.railId}` : 'MAIN LINE'));
     if (blkUpper.includes('LOOP') && !normalized.includes('LOOP')) {
       return 'COMMON LOOP LINE';
     }
@@ -923,13 +1453,17 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     isInNonTrackZone,
     isNearDrawingNumber,
     detectedCircles,
-    circleAspects,
+    smallDotCircles,
+    circleAspects: mainCircleAspects,
     signalClusters,
     quarterDomes,
+    postStems,
     lineLabels,
     trackRails,
     namedTrackRails,
     measuredTrackGapY,
+    localGapY,
+    findHostRail,
     findNearestLine,
     marginArrowVotes,
   };

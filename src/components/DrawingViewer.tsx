@@ -5,10 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Crosshair,
-  Eye,
-  EyeOff,
   FileWarning,
-  Layers,
   Maximize2,
   Moon,
   Play,
@@ -201,7 +198,6 @@ export function DrawingViewer({
     // CAD state
     const [cadLoading, setCadLoading] = useState(false);
     const [cadDarkBg, setCadDarkBg] = useState(true);
-    const [showLayersPanel, setShowLayersPanel] = useState(false);
     const [hiddenLayers, setHiddenLayers] = useState<Set<string>>(new Set());
     const [detectedMeta, setDetectedMeta] = useState<DetectedLayoutMeta>({
       stationName: '',
@@ -977,15 +973,6 @@ export function DrawingViewer({
 
     const handleMouseUp = () => setIsPanning(false);
 
-    const toggleLayer = (layerName: string) => {
-      setHiddenLayers((prev) => {
-        const next = new Set(prev);
-        if (next.has(layerName)) next.delete(layerName);
-        else next.add(layerName);
-        return next;
-      });
-    };
-
     const commitZoomInput = () => {
       const parsed = Number.parseFloat(zoomInput);
       if (Number.isFinite(parsed)) {
@@ -1181,18 +1168,6 @@ export function DrawingViewer({
                   {cadDarkBg ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
                   {cadDarkBg ? 'Paper' : 'Blueprint'}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setShowLayersPanel((v) => !v)}
-                  className={`px-2 py-1 text-xs font-medium rounded flex items-center gap-1 whitespace-nowrap ${
-                    showLayersPanel
-                      ? 'bg-slate-900 text-white'
-                      : 'text-slate-700 hover:bg-slate-200/70'
-                  }`}
-                >
-                  <Layers className="w-3.5 h-3.5" />
-                  Layers ({drawing.cadData?.layers.length || 0})
-                </button>
               </div>
             )}
 
@@ -1334,69 +1309,6 @@ export function DrawingViewer({
               </button>
             )}
           </div>
-
-          {/* CAD Layer Visibility Sidebar */}
-          {isCad && showLayersPanel && drawing.cadData && (
-            <aside className="w-64 border-l border-slate-200 bg-white flex flex-col shrink-0">
-              <div className="px-3 py-2.5 border-b border-slate-200 flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-900">CAD Layers</span>
-                <div className="flex items-center gap-2 text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => setHiddenLayers(new Set())}
-                    className="text-blue-700 hover:underline"
-                  >
-                    All On
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setHiddenLayers(new Set(drawing.cadData!.layers.map((l) => l.name)))}
-                    className="text-slate-600 hover:underline"
-                  >
-                    All Off
-                  </button>
-                </div>
-              </div>
-              <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
-                {drawing.cadData.layers.map((layer) => {
-                  const isHidden = hiddenLayers.has(layer.name);
-                  return (
-                    <button
-                      key={layer.name}
-                      type="button"
-                      onClick={() => toggleLayer(layer.name)}
-                      className="w-full px-3 py-2 flex items-center justify-between text-left hover:bg-slate-50 transition-colors"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className="w-2.5 h-2.5 rounded-sm shrink-0 border border-slate-300"
-                          style={{ backgroundColor: layer.color }}
-                        />
-                        <span
-                          className={`text-xs truncate ${
-                            isHidden ? 'text-slate-400 line-through' : 'text-slate-800 font-medium'
-                          }`}
-                          title={layer.name}
-                        >
-                          {layer.name}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0 ml-2">
-                        <span className="text-[11px] font-mono tabular-nums text-slate-400">
-                          {layer.entityCount}
-                        </span>
-                        {isHidden ? (
-                          <EyeOff className="w-3.5 h-3.5 text-slate-400" />
-                        ) : (
-                          <Eye className="w-3.5 h-3.5 text-slate-600" />
-                        )}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </aside>
-          )}
         </div>
       </div>
     );

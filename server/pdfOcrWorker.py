@@ -661,10 +661,10 @@ def process_pdf(pdf_path, page_num=1):
         # is 25-35px tall and never misread.
         ocr_tiles = []
         if clip_h < 350 or clip_w > clip_h * 2.2:
-            num_tiles = max(4, min(7, int(round(clip_w / max(clip_h * 1.0, 120.0)))))
+            num_tiles = max(5, min(9, int(round(clip_w / max(clip_h * 0.65, 100.0)))))
             tile_w = clip_w / num_tiles
-            overlap = tile_w * 0.12
-            target_scale = min(6.0, min(3600.0 / max(tile_w, 1.0), max(2.8, 1600.0 / max(clip_h, 1.0))))
+            overlap = tile_w * 0.14
+            target_scale = min(6.0, min(3800.0 / max(tile_w, 1.0), max(3.6, 2200.0 / max(clip_h, 1.0))))
             for ti in range(num_tiles):
                 tx0 = max(clip_rect.x0, clip_rect.x0 + ti * tile_w - (overlap if ti > 0 else 0.0))
                 tx1 = min(clip_rect.x1, clip_rect.x0 + (ti + 1) * tile_w + (overlap if ti < num_tiles - 1 else 0.0))
@@ -776,20 +776,108 @@ def process_pdf(pdf_path, page_num=1):
         rad = (w + h) / 4
 
         has_curves = any(it[0] == 'c' for it in items)
+        curve_items = [it for it in items if it[0] == 'c']
         line_items = [it for it in items if it[0] == 'l']
-        is_poly_circle = 6 <= len(line_items) <= 12
-        if not has_curves and not is_poly_circle and len(line_items) > 12 and 0.8 <= rad <= 40.0 and abs(w - h) <= max(1.8, rad * 0.25):
-            # AutoCAD PDFs often export CIRCLE entities as 16..64-segment closed polyline rings
-            radial_ok = 0
+
+        # Detect 90-degree Shunt Quarter-Dome sectors so curved sector wedges are NEVER misclassified as full circles.
+        has_two_ortho_legs = False
+        if len(line_items) >= 2 and max(w, h) > 0.5:
+            min_leg = max(w, h) * 0.55
+            horiz_leg = any(
+                abs(it[2].y - it[1].y) <= max(w, h) * 0.22 and abs(it[2].x - it[1].x) >= min_leg
+                for it in line_items
+            )
+            vert_leg = any(
+                abs(it[2].x - it[1].x) <= max(w, h) * 0.22 and abs(it[2].y - it[1].y) >= min_leg
+                for it in line_items
+            )
+            has_two_ortho_legs = horiz_leg and vert_leg
+
+        curve_quads_hit = 0
+        if curve_items:
+            q_set = set()
+            eps_q = max(w, h) * 0.08
+            for it in curve_items:
+                for pt in it[1:]:
+                    if hasattr(pt, 'x') and hasattr(pt, 'y'):
+                        px, py = pt.x, page_h - pt.y
+                        if abs(px - cx) > eps_q and abs(py - cy) > eps_q:
+                            q_set.add((1 if px > cx else -1, 1 if py > cy else -1))
+            curve_quads_hit = len(q_set)
+
+        is_quarter_dome = (
+            1.2 <= max(w, h) <= 45.0
+            and min(w, h) >= max(w, h) * 0.62
+            and (
+                (has_two_ortho_legs and (has_curves or len(line_items) >= 2))
+                or (has_curves and 1 <= len(curve_items) <= 2 and curve_quads_hit <= 2 and len(line_items) >= 1)
+            )
+        )
+
+        aspect_ratio = min(w, h) / max(w, h, 1e-4)
+        poly_quads = set()
+        if 6 <= len(line_items) <= 64 and not has_two_ortho_legs and not has_curves and 0.6 <= rad <= 40.0 and aspect_ratio >= 0.85:
+            eps_pq = max(w, h) * 0.08
             for it in line_items:
                 p = it[1]
-                d_rad = ((p.x - cx) ** 2 + ((page_h - p.y) - cy) ** 2) ** 0.5
-                if 0.72 * rad <= d_rad <= 1.28 * rad:
-                    radial_ok += 1
-            if radial_ok >= len(line_items) * 0.85:
-                is_poly_circle = True
+                px, py = p.x, page_h - p.y
+                if abs(px - cx) > eps_pq and abs(py - cy) > eps_pq:
+                    poly_quads.add((1 if px > cx else -1, 1 if py > cy else -1))
 
-        if 0.8 <= rad <= 40.0 and abs(w - h) < max(3.0, rad * 0.45) and (has_curves or is_poly_circle):
+        is_poly_circle = False
+        if len(poly_quads) >= 4 and len(line_items) >= 6:
+            seg_lens = [
+                ((it[2].x - it[1].x) ** 2 + (it[2].y - it[1].y) ** 2) ** 0.5
+                for it in line_items
+            ]
+            min_seg = min(seg_lens) if seg_lens else 0.0
+            max_seg = max(seg_lens) if seg_lens else 0.0
+            if len(line_items) <= 12 and min_seg > 0.0 and max_seg / min_seg <= 2.6:
+                is_poly_circle = True
+            elif len(line_items) > 12:
+                # AutoCAD PDFs often export CIRCLE entities as 16..64-segment closed polyline rings
+                radial_ok = 0
+                for it in line_items:
+                    p = it[1]
+                    d_rad = ((p.x - cx) ** 2 + ((page_h - p.y) - cy) ** 2) ** 0.5
+                    if 0.78 * rad <= d_rad <= 1.22 * rad:
+                        radial_ok += 1
+                if radial_ok >= len(line_items) * 0.88:
+                    is_poly_circle = True
+
+        if is_quarter_dome:
+            qd_pts = []
+            for it in items:
+                if it[0] == 'l':
+                    p1, p2 = it[1], it[2]
+                    if not qd_pts:
+                        qd_pts.append({"x": round(p1.x, 2), "y": round(page_h - p1.y, 2)})
+                    qd_pts.append({"x": round(p2.x, 2), "y": round(page_h - p2.y, 2)})
+                elif it[0] == 'c' and len(it) >= 5:
+                    p0, p1, p2, p3 = it[1], it[2], it[3], it[4]
+                    if not qd_pts:
+                        qd_pts.append({"x": round(p0.x, 2), "y": round(page_h - p0.y, 2)})
+                    for t_step in (0.5, 1.0):
+                        u = 1.0 - t_step
+                        bx = (u**3)*p0.x + 3*(u**2)*t_step*p1.x + 3*u*(t_step**2)*p2.x + (t_step**3)*p3.x
+                        by = (u**3)*p0.y + 3*(u**2)*t_step*p1.y + 3*u*(t_step**2)*p2.y + (t_step**3)*p3.y
+                        qd_pts.append({"x": round(bx, 2), "y": round(page_h - by, 2)})
+            if len(qd_pts) >= 3:
+                pid = f"qd_{len(entities)+1}"
+                entities.append({
+                    "id": pid,
+                    "type": "LWPOLYLINE",
+                    "layer": "PDF_VECTOR",
+                    "color": color,
+                    "blockSource": "PDF_QUARTER_DOME",
+                    "points": qd_pts[:8]
+                })
+        elif (
+            0.6 <= rad <= 40.0
+            and aspect_ratio >= 0.80
+            and abs(w - h) < max(0.6, rad * 0.35)
+            and ((has_curves and curve_quads_hit >= 3) or (has_curves and not curve_items) or is_poly_circle)
+        ):
             cid = f"circle_{len(circles)+1}"
             circles.append({
                 "id": cid,
@@ -810,21 +898,23 @@ def process_pdf(pdf_path, page_num=1):
         else:
             if 0.4 <= max(w, h) <= 10.0 and min(w, h) <= 5.0 and len(items) >= 2:
                 dash_frags.append((r.x0, page_h - r.y1, r.x1, page_h - r.y0, cx, cy, color))
-            if len(line_items) == 2 and not has_curves and 2.0 <= w <= 18.0 and 2.0 <= h <= 18.0:
-                p1, p2 = line_items[0][1], line_items[0][2]
-                p3 = line_items[1][2]
-                pid = f"poly_{len(entities)+1}"
-                entities.append({
-                    "id": pid,
-                    "type": "LWPOLYLINE",
-                    "layer": "PDF_VECTOR",
-                    "color": color,
-                    "points": [
-                        {"x": round(p1.x, 2), "y": round(page_h - p1.y, 2)},
-                        {"x": round(p2.x, 2), "y": round(page_h - p2.y, 2)},
-                        {"x": round(p3.x, 2), "y": round(page_h - p3.y, 2)},
-                    ]
-                })
+            if not has_curves and 2 <= len(line_items) <= 6 and 1.5 <= max(w, h) <= 28.0 and 1.2 <= min(w, h) <= 28.0:
+                tri_pts = []
+                for it in line_items:
+                    for raw_pt in (it[1], it[2]):
+                        px = round(raw_pt.x, 2)
+                        py = round(page_h - raw_pt.y, 2)
+                        if not any(abs(u["x"] - px) < 0.15 and abs(u["y"] - py) < 0.15 for u in tri_pts):
+                            tri_pts.append({"x": px, "y": py})
+                if len(tri_pts) == 3:
+                    pid = f"poly_{len(entities)+1}"
+                    entities.append({
+                        "id": pid,
+                        "type": "LWPOLYLINE",
+                        "layer": "PDF_VECTOR",
+                        "color": color,
+                        "points": tri_pts
+                    })
 
         # Always extract individual line segments (including short/diagonal signal aspect strokes)
         for it in line_items:

@@ -24,6 +24,7 @@ import type {
   DeterministicCadExtraction,
   OcrAnchorHint,
   SimpleItem,
+  TrackRail,
 } from './types';
 import type { Stage1Structure } from './stage1Structure';
 import type { Stage2Anchors } from './stage2Anchors';
@@ -207,6 +208,8 @@ export function runStage4RoutingAndTables(
     leftAdjStation,
     rightAdjStation,
     turnoutJunctions,
+    trackRails,
+    localGapY,
     isInNonTrackZone,
   } = s1;
   const { rfidTags, kmIncreasesRight, points, tins, trackCircuits, lcGates, foulingMarks } = s2;
@@ -234,6 +237,8 @@ export function runStage4RoutingAndTables(
         footTag: s.footTag?.label || '',
         facing: s.facing,
         postGroupId: s.postGroupId || '',
+        ...(s.hostRailId ? { hostRailId: String(s.hostRailId) } : {}),
+        ...(s.postFacing ? { postFacing: s.postFacing } : {}),
         ...(s.callingOnLabel ? { callingOnSignal: s.callingOnLabel } : {}),
         ...(s.stationTag ? { adjacentStation: s.stationTag } : {}),
       },
@@ -258,6 +263,7 @@ export function runStage4RoutingAndTables(
         roleCode: r.roleCode,
         facing: r.facing,
         isFoulingMark: r.isFoulingMark ? 'Yes' : 'No',
+        ...(r.hostRailId ? { hostRailId: String(r.hostRailId) } : {}),
         ...(typeof r.loc1Meters === 'number' ? { loc1Meters: String(r.loc1Meters) } : {}),
         ...(typeof r.loc2Meters === 'number' ? { loc2Meters: String(r.loc2Meters) } : {}),
       },
@@ -361,15 +367,16 @@ export function runStage4RoutingAndTables(
   // Determine canonical Start-to-End order per line using travel arrow direction (RIGHT: minX->maxX, LEFT: maxX->minX)
   const lineRank = (lineName: string): number => {
     const u = lineName.toUpperCase();
-    if (u === 'DN MAIN LINE') return 0;
-    if (u.includes('MMTS') && u.includes('D')) return 1;
-    if (u.includes('DN') && u.includes('LOOP')) return 2;
-    if (u.includes('COMMON') && u.includes('LOOP')) return 3;
-    if (u === 'UP MAIN LINE') return 4;
+    if (u.includes('MMTS') && (u.includes('DN') || u.includes('DOWN'))) return 1;
     if (u.includes('MMTS') && u.includes('UP')) return 5;
-    if (u.includes('UP') && u.includes('LOOP')) return 6;
-    if (u.includes('LOOP')) return 7;
-    return 8;
+    if (u.includes('MMTS')) return 6;
+    if ((u.includes('DN') || u.includes('DOWN')) && u.includes('LOOP')) return 2;
+    if (u.includes('DN') || u.includes('DOWN')) return 0;
+    if (u.includes('COMMON') && u.includes('LOOP')) return 3;
+    if (u.includes('UP') && u.includes('LOOP')) return 7;
+    if (u.includes('UP')) return 4;
+    if (u.includes('LOOP')) return 8;
+    return 9;
   };
   const postRoleRank = (s: DetectedSignal): number => {
     if (s.isCallingOn) return 2;
@@ -377,9 +384,43 @@ export function runStage4RoutingAndTables(
     return 0;
   };
 
-  // Group key splits generic MAIN LINE by track Y-band so opposite directions order cleanly
-  const flowGroupKey = (s: DetectedSignal): string =>
-    s.line === 'MAIN LINE' ? `MAIN@${Math.round(s.y / Math.max(12 * localScale, yBandTol * 1.4))}` : s.line;
+  const railById = new Map<number, TrackRail>();
+  for (const tr of trackRails) railById.set(tr.railId, tr);
+
+  const resolveRailY = (item: { y: number; hostRailId?: number }): number =>
+    (item.hostRailId ? railById.get(item.hostRailId)?.y : undefined) ?? item.y;
+
+  const isSameLogicalRail = (
+    a: { x: number; y: number; hostRailId?: number },
+    b: { x: number; y: number; hostRailId?: number }
+  ): boolean => {
+    const midX = (a.x + b.x) * 0.5;
+    const gap = Math.max(localGapY(midX, a.y), localGapY(midX, b.y), 16);
+    if (a.hostRailId && b.hostRailId) {
+      if (a.hostRailId === b.hostRailId) return true;
+      const rA = railById.get(a.hostRailId);
+      const rB = railById.get(b.hostRailId);
+      if (rA && rB) {
+        const overlapX = Math.min(rA.maxX, rB.maxX) - Math.max(rA.minX, rB.minX);
+        const minSpan = Math.min(rA.maxX - rA.minX, rB.maxX - rB.minX);
+        if (Math.abs(rA.y - rB.y) <= Math.max(4 * localScale, gap * 0.24) && overlapX < minSpan * 0.35) {
+          return true;
+        }
+        return false;
+      }
+    }
+    return Math.abs(a.y - b.y) <= Math.min(yBandTol * 0.9, Math.max(8 * localScale, gap * 0.56));
+  };
+
+  // Group key splits generic MAIN LINE / unlabelled tracks by host rail so opposite directions order cleanly
+  const flowGroupKey = (s: DetectedSignal): string => {
+    if (s.line === 'MAIN LINE' || s.line.startsWith('TRACK_')) {
+      return s.hostRailId
+        ? `RAIL#${s.hostRailId}`
+        : `MAIN@${Math.round(s.y / Math.max(12 * localScale, localGapY(s.x, s.y) * 0.65))}`;
+    }
+    return s.line;
+  };
 
   const groupTravelDir = new Map<string, 'RIGHT' | 'LEFT'>();
   const dirVotes = new Map<string, { right: number; left: number }>();
@@ -419,11 +460,12 @@ export function runStage4RoutingAndTables(
       routeX < yardMinX ? bt.x < yardMinX : routeX > yardMaxX ? bt.x > yardMaxX : true
     );
     const pool = sideBlockTins.length > 0 ? sideBlockTins : blockTins;
+    const bandLimit = Math.min(yBandTol, Math.max(10 * localScale, localGapY(routeX, routeY) * 0.58));
     const sameTrack = pool
-      .filter((bt) => Math.abs(bt.y - routeY) <= yBandTol)
+      .filter((bt) => Math.abs(bt.y - routeY) <= bandLimit)
       .sort((a, b) => Math.abs(a.x - routeX) - Math.abs(b.x - routeX))[0];
     const oppositeTrack = pool
-      .filter((bt) => Math.abs(bt.y - routeY) > yBandTol)
+      .filter((bt) => Math.abs(bt.y - routeY) > bandLimit)
       .sort((a, b) => Math.abs(a.x - (sameTrack?.x ?? routeX)) - Math.abs(b.x - (sameTrack?.x ?? routeX)))[0];
     return {
       blockTin: sameTrack?.label || '',
@@ -431,10 +473,18 @@ export function runStage4RoutingAndTables(
     };
   };
 
+  interface TurnoutBridge {
+    bridgeX: number;
+    entryBridgeX: number;
+    exitBridgeX: number;
+    strongGeomAndPoint: boolean;
+  }
+
   interface CorridorRoute {
     entry: DetectedSignal;
     exit: DetectedSignal;
     enRouteTags: DetectedRfidTag[];
+    oppEnRouteTags: DetectedRfidTag[];
     segmentDistances: Array<number | null>;
     tagSequenceStr: string;
     distanceMeters: number | null;
@@ -455,41 +505,157 @@ export function runStage4RoutingAndTables(
   const buildRouteBetween = (
     entry: DetectedSignal,
     exit: DetectedSignal,
-    isCrossoverOrLoopTurnout: boolean
+    isCrossoverOrLoopTurnout: boolean,
+    bridge?: TurnoutBridge
   ) => {
     if (entry.label.trim().toUpperCase() === exit.label.trim().toUpperCase()) return;
     if (entry.postGroupId && exit.postGroupId && entry.postGroupId === exit.postGroupId) return;
     const minConf = (settings as any).minSignalConfidence ?? 0.65;
     if ((entry.confidence ?? 1) < minConf || (exit.confidence ?? 1) < minConf) return;
-    const routeKey = `${entry.label.toUpperCase()}->${exit.label.toUpperCase()}`;
+    const routeKey = `${entry.label.trim().toUpperCase()}->${exit.label.trim().toUpperCase()}`;
     if (seenRouteKeys.has(routeKey)) return;
     seenRouteKeys.add(routeKey);
 
-    const minX = Math.min(entry.x, exit.x) - 18 * scaleFactor;
-    const maxX = Math.max(entry.x, exit.x) + 18 * scaleFactor;
-    const minY = Math.min(entry.y, exit.y) - yBandTol;
-    const maxY = Math.max(entry.y, exit.y) + yBandTol;
+    const dirSign = entry.facing === 'RIGHT' ? 1 : -1;
+    const invertedFacing: 'RIGHT' | 'LEFT' = entry.facing === 'RIGHT' ? 'LEFT' : 'RIGHT';
+    const yEntry = resolveRailY(entry);
+    const yExit = resolveRailY(exit);
+    const midX = (entry.x + exit.x) * 0.5;
+    const routeGap = Math.max(
+      localGapY(entry.x, yEntry),
+      localGapY(midX, (yEntry + yExit) * 0.5),
+      localGapY(exit.x, yExit),
+      16
+    );
+    const straightBand = Math.min(yBandTol, Math.max(8 * localScale, routeGap * 0.44));
+    const trackNarrowTol = Math.min(yBandTol * 0.95, Math.max(7 * localScale, routeGap * 0.42));
 
-    const routeTags = rfidTags
+    const startAnchorX = entry.footTag
+      ? dirSign > 0
+        ? Math.min(entry.x, entry.footTag.x)
+        : Math.max(entry.x, entry.footTag.x)
+      : entry.x;
+    const endAnchorX = exit.footTag
+      ? dirSign > 0
+        ? Math.max(exit.x, exit.footTag.x)
+        : Math.min(exit.x, exit.footTag.x)
+      : exit.x;
+
+    const onEntryRail = (item: { x: number; y: number; hostRailId?: number }): boolean => {
+      if (entry.hostRailId && item.hostRailId) {
+        return isSameLogicalRail({ x: item.x, y: item.y, hostRailId: item.hostRailId }, entry);
+      }
+      return Math.abs(item.y - yEntry) <= trackNarrowTol;
+    };
+    const onExitRail = (item: { x: number; y: number; hostRailId?: number }): boolean => {
+      if (exit.hostRailId && item.hostRailId) {
+        return isSameLogicalRail({ x: item.x, y: item.y, hostRailId: item.hostRailId }, exit);
+      }
+      return Math.abs(item.y - yExit) <= trackNarrowTol;
+    };
+
+    const bridgeSegSlackX = Math.max(10 * localScale, routeGap * 0.38);
+    const bridgeBoxPadX = Math.max(14 * localScale, routeGap * 0.55);
+    const bridgeYMin = Math.min(yEntry, yExit) - Math.min(trackNarrowTol * 0.55, routeGap * 0.28);
+    const bridgeYMax = Math.max(yEntry, yExit) + Math.min(trackNarrowTol * 0.55, routeGap * 0.28);
+    const bridgeXMin = bridge
+      ? Math.min(bridge.entryBridgeX, bridge.exitBridgeX) - bridgeBoxPadX
+      : Math.min(entry.x, exit.x);
+    const bridgeXMax = bridge
+      ? Math.max(bridge.entryBridgeX, bridge.exitBridgeX) + bridgeBoxPadX
+      : Math.max(entry.x, exit.x);
+
+    const isInBridgeBox = (px: number, py: number): boolean =>
+      Boolean(bridge) && px >= bridgeXMin && px <= bridgeXMax && py >= bridgeYMin && py <= bridgeYMax;
+
+    const isAlongCorridorRail = (
+      item: { x: number; y: number; hostRailId?: number },
+      startSlack = 6 * localScale,
+      endSlack = 6 * localScale
+    ): boolean => {
+      const fwdFromStart = dirSign * (item.x - startAnchorX);
+      const fwdFromEnd = dirSign * (item.x - endAnchorX);
+      if (fwdFromStart < -startSlack || fwdFromEnd > endSlack) return false;
+      if (!isCrossoverOrLoopTurnout || !bridge) {
+        return onEntryRail(item);
+      }
+      const inSeg1 = onEntryRail(item) && dirSign * (item.x - bridge.entryBridgeX) <= bridgeSegSlackX;
+      const inSeg2 = onExitRail(item) && dirSign * (item.x - bridge.exitBridgeX) >= -bridgeSegSlackX;
+      return inSeg1 || inSeg2;
+    };
+
+    const rawRouteTags = rfidTags
       .filter((rt) => {
-        if (rt.facing !== 'UNKNOWN' && rt.facing !== entry.facing) return false;
-        if (rt.x < minX || rt.x > maxX || rt.y < minY || rt.y > maxY) return false;
-        if (!isCrossoverOrLoopTurnout) return true;
-        const dx = exit.x - entry.x;
-        const frac = Math.abs(dx) > 1 ? Math.max(0, Math.min(1, (rt.x - entry.x) / dx)) : 0.5;
-        const interpY = entry.y + (exit.y - entry.y) * frac;
-        return Math.abs(rt.y - interpY) <= yBandTol * 1.15;
+        if (rt.isDotted) return false;
+        if (rt.id === entry.footTag?.id || rt.id === exit.footTag?.id) return false;
+        if (rt.roleCode === 'T') {
+          if (!isCrossoverOrLoopTurnout || !bridge) return false;
+          if (rt.facing !== 'UNKNOWN' && rt.facing !== entry.facing) return false;
+          return isInBridgeBox(rt.x, rt.y);
+        }
+        if (rt.facing !== 'UNKNOWN') {
+          if (rt.facing !== entry.facing) return false;
+        } else if (rt.roleCode !== 'A' && rt.directionLabel !== 'Unknown' && rt.directionLabel !== entry.directionLabel) {
+          return false;
+        }
+        const startSlack = 3 * localScale;
+        const endSlack = 3 * localScale;
+        if (dirSign * (rt.x - startAnchorX) <= -startSlack) return false;
+        if (dirSign * (rt.x - endAnchorX) >= endSlack) return false;
+        return isAlongCorridorRail(rt, startSlack, endSlack);
       })
       .sort((a, b) => (entry.facing === 'RIGHT' ? a.x - b.x : b.x - a.x));
 
-    const orderedTags: DetectedRfidTag[] = [];
-    if (entry.footTag) orderedTags.push(entry.footTag);
+    // Keep at most the closest T-tag inside a multi-track bridge zone if multiple unrelated T-tags exist near one X
+    let routeTags = rawRouteTags;
+    if (isCrossoverOrLoopTurnout && bridge) {
+      const tTags = rawRouteTags.filter((rt) => rt.roleCode === 'T');
+      if (tTags.length > 1) {
+        const bMidX = (bridge.entryBridgeX + bridge.exitBridgeX) * 0.5;
+        const bMidY = (yEntry + yExit) * 0.5;
+        const bestT = [...tTags].sort(
+          (a, b) => Math.hypot(a.x - bMidX, a.y - bMidY) - Math.hypot(b.x - bMidX, b.y - bMidY)
+        )[0];
+        routeTags = rawRouteTags.filter((rt) => rt.roleCode !== 'T' || rt.id === bestT.id);
+      }
+    }
+
+    // Filter opposite-direction (TSL) tags along the same traversed 2-rail corridor
+    const oppEnRouteTags = rfidTags
+      .filter((rt) => {
+        if (rt.isDotted) return false;
+        if (rt.roleCode === 'T') {
+          if (!isCrossoverOrLoopTurnout || !bridge) return false;
+          if (rt.facing !== 'UNKNOWN' && rt.facing !== invertedFacing) return false;
+          return isInBridgeBox(rt.x, rt.y);
+        }
+        if (rt.facing !== invertedFacing) return false;
+        return isAlongCorridorRail(rt, 10 * localScale, 10 * localScale);
+      })
+      .sort((a, b) => (entry.facing === 'RIGHT' ? b.x - a.x : a.x - b.x));
+
+    const preOrderedTags: DetectedRfidTag[] = [];
+    if (entry.footTag) preOrderedTags.push(entry.footTag);
     for (const rt of routeTags) {
-      if (!orderedTags.some((o) => o.id === rt.id)) orderedTags.push(rt);
+      if (!preOrderedTags.some((o) => o.id === rt.id)) preOrderedTags.push(rt);
     }
-    if (exit.footTag && !orderedTags.some((o) => o.id === exit.footTag!.id)) {
-      orderedTags.push(exit.footTag);
+    if (exit.footTag && !preOrderedTags.some((o) => o.id === exit.footTag!.id)) {
+      preOrderedTags.push(exit.footTag);
     }
+
+    // Sanitize monotonic chainage for intermediate non-A tags when no A adjustment tag resets chainage on this corridor
+    const hasATag = preOrderedTags.some((t) => t.roleCode === 'A');
+    const startM = entry.footTag?.absMeters;
+    const endM = exit.footTag?.absMeters;
+    const orderedTags =
+      !hasATag && typeof startM === 'number' && typeof endM === 'number' && Math.abs(endM - startM) > 50
+        ? preOrderedTags.filter((t) => {
+            if (t.id === entry.footTag?.id || t.id === exit.footTag?.id || typeof t.absMeters !== 'number') return true;
+            const loM = Math.min(startM, endM) - 55;
+            const hiM = Math.max(startM, endM) + 55;
+            return t.absMeters >= loM && t.absMeters <= hiM;
+          })
+        : preOrderedTags;
 
     const seqParts: string[] = [];
     const segmentDistances: Array<number | null> = [];
@@ -553,47 +719,46 @@ export function runStage4RoutingAndTables(
     const Lx = rLen > 1e-4 ? rdx / rLen : entry.facing === 'RIGHT' ? 1 : -1;
     const Ly = rLen > 1e-4 ? rdy / rLen : 0;
 
+    const straightPerpLimit = Math.min(yBandTol * 1.05, Math.max(8 * localScale, routeGap * 0.46));
+
     const routePointsWithMeta: Array<{ label: string; distAlong: number; position: 'Normal' | 'Reverse' }> = [];
     const seenRoutePtLabels = new Set<string>();
+    const bridgePtBaseNums = new Set<string>();
+
+    const pointMatchesCorridor = (p: SimpleItem): boolean => {
+      if (isCrossoverOrLoopTurnout && bridge && isInBridgeBox(p.x, p.y)) return true;
+      return isAlongCorridorRail(p, 8 * localScale, 8 * localScale);
+    };
 
     for (const p of points) {
+      if (!pointMatchesCorridor(p)) continue;
+      if (isCrossoverOrLoopTurnout && bridge && isInBridgeBox(p.x, p.y)) {
+        const b = pointBaseNum(p.label);
+        if (b) bridgePtBaseNums.add(b);
+      }
+    }
+
+    for (const p of points) {
+      if (!pointMatchesCorridor(p)) continue;
       const vx = p.x - entry.x;
       const vy = p.y - entry.y;
       const distAlong = vx * Lx + vy * Ly;
-      const perpDist = Math.abs(-Ly * vx + Lx * vy);
-      if (distAlong < -10 * scaleFactor || distAlong > rLen + 10 * scaleFactor) continue;
-      const maxPerp = isCrossoverOrLoopTurnout ? yBandTol * 2.2 : yBandTol * 1.3;
-      if (perpDist > maxPerp) continue;
       const normLabel = normalizePointLabel(p.label);
       if (normLabel === '-' || seenRoutePtLabels.has(normLabel)) continue;
       seenRoutePtLabels.add(normLabel);
 
-      let nearestTag: DetectedRfidTag | null = null;
-      let minTagDist = Infinity;
-      for (const rt of rfidTags) {
-        const tagVx = rt.x - entry.x;
-        const tagVy = rt.y - entry.y;
-        if (Math.abs(-Ly * tagVx + Lx * tagVy) > yBandTol * 2.5) continue;
-        const d = Math.hypot(rt.x - p.x, rt.y - p.y);
-        if (d < minTagDist) {
-          minTagDist = d;
-          nearestTag = rt;
+      let position: 'Normal' | 'Reverse' = 'Normal';
+      if (isCrossoverOrLoopTurnout) {
+        if (bridge) {
+          const base = pointBaseNum(p.label);
+          if (isInBridgeBox(p.x, p.y) || (base && bridgePtBaseNums.has(base))) {
+            position = 'Reverse';
+          }
+        } else {
+          position = 'Reverse';
         }
       }
-
-      let Tx = Lx;
-      let Ty = Ly;
-      if (nearestTag && minTagDist < 250 * scaleFactor) {
-        if (nearestTag.facing === 'RIGHT') { Tx = 1; Ty = 0; }
-        else if (nearestTag.facing === 'LEFT') { Tx = -1; Ty = 0; }
-        else if (nearestTag.directionLabel === 'Nominal') { Tx = entry.facing === 'RIGHT' ? 1 : -1; Ty = 0; }
-        else if (nearestTag.directionLabel === 'Reverse') { Tx = entry.facing === 'RIGHT' ? -1 : 1; Ty = 0; }
-      } else {
-        Tx = isCrossoverOrLoopTurnout ? -Lx : Lx;
-        Ty = isCrossoverOrLoopTurnout ? -Ly : Ly;
-      }
-      const dot = Lx * Tx + Ly * Ty;
-      routePointsWithMeta.push({ label: normLabel, distAlong, position: dot >= 0 ? 'Normal' : 'Reverse' });
+      routePointsWithMeta.push({ label: normLabel, distAlong, position });
     }
 
     routePointsWithMeta.sort((a, b) => a.distAlong - b.distAlong);
@@ -609,7 +774,7 @@ export function runStage4RoutingAndTables(
           const vy = tc.y - entry.y;
           const distAlong = vx * Lx + vy * Ly;
           const perpDist = Math.abs(-Ly * vx + Lx * vy);
-          return distAlong <= 20 * scaleFactor && distAlong >= -120 * scaleFactor && perpDist <= yBandTol * 1.5;
+          return distAlong <= 20 * scaleFactor && distAlong >= -120 * scaleFactor && perpDist <= straightPerpLimit * 1.25;
         })
         .sort((a, b) => Math.hypot(a.x - entry.x, a.y - entry.y) - Math.hypot(b.x - entry.x, b.y - entry.y));
       if (approachTcs.length > 0) {
@@ -624,27 +789,29 @@ export function runStage4RoutingAndTables(
       const inRouteTcItems = trackCircuits
         .filter((tc) => {
           if (tc.subType === 'Axle Counter Detection Point (DP)') return false;
-          const vx = tc.x - entry.x;
-          const vy = tc.y - entry.y;
-          const distAlong = vx * Lx + vy * Ly;
-          const perpDist = Math.abs(-Ly * vx + Lx * vy);
-          const maxPerp = isCrossoverOrLoopTurnout ? yBandTol * 2.2 : yBandTol * 1.3;
-          return distAlong >= -15 * scaleFactor && distAlong <= rLen + 15 * scaleFactor && perpDist <= maxPerp;
+          return isAlongCorridorRail(tc, 10 * localScale, 10 * localScale) || (isCrossoverOrLoopTurnout && bridge && isInBridgeBox(tc.x, tc.y));
         })
         .map((tc) => ({ label: tc.label, distAlong: (tc.x - entry.x) * Lx + (tc.y - entry.y) * Ly }));
 
-      const berthingKeyword = entry.line.includes('DOWN')
-        ? 'DMT'
-        : entry.line.includes('UP') && entry.line.includes('LOOP')
-          ? 'ULT'
-          : entry.line.includes('UP')
-            ? 'UMT'
-            : entry.line.includes('COMMON') || entry.line.includes('LOOP')
-              ? 'CLT'
-              : '';
-      const matchedBerthingTc = berthingKeyword
-        ? trackCircuits.find((tc) => tc.label.toUpperCase() === berthingKeyword)
-        : null;
+      const berthingKeyword = entry.line.includes('MMTS')
+        ? ''
+        : entry.line.includes('DN') || entry.line.includes('DOWN')
+          ? (entry.line.includes('LOOP') ? 'DLT' : 'DMT')
+          : entry.line.includes('UP') && entry.line.includes('LOOP')
+            ? 'ULT'
+            : entry.line.includes('UP')
+              ? 'UMT'
+              : entry.line.includes('COMMON') || entry.line.includes('LOOP')
+                ? 'CLT'
+                : '';
+      const matchedBerthingTc =
+        berthingKeyword && entry.sectionType === 'Station Section'
+          ? trackCircuits.find(
+              (tc) =>
+                tc.label.toUpperCase() === berthingKeyword &&
+                Math.abs(tc.y - yExit) <= trackNarrowTol * 1.15
+            )
+          : null;
       if (matchedBerthingTc && !inRouteTcItems.some((item) => item.label.toUpperCase() === matchedBerthingTc.label.toUpperCase())) {
         inRouteTcItems.push({ label: matchedBerthingTc.label, distAlong: rLen * 0.9 });
       }
@@ -663,12 +830,7 @@ export function runStage4RoutingAndTables(
       const inRouteTinItems = tins
         .filter((tin) => {
           if (blockTinSet.has(tin.label.toUpperCase())) return false;
-          const vx = tin.x - entry.x;
-          const vy = tin.y - entry.y;
-          const distAlong = vx * Lx + vy * Ly;
-          const perpDist = Math.abs(-Ly * vx + Lx * vy);
-          const maxPerp = isCrossoverOrLoopTurnout ? yBandTol * 2.2 : yBandTol * 1.3;
-          return distAlong >= -10 * scaleFactor && distAlong <= rLen + 10 * scaleFactor && perpDist <= maxPerp;
+          return isAlongCorridorRail(tin, 8 * localScale, 8 * localScale) || (isCrossoverOrLoopTurnout && bridge && isInBridgeBox(tin.x, tin.y));
         })
         .map((tin) => ({ label: tin.label, distAlong: (tin.x - entry.x) * Lx + (tin.y - entry.y) * Ly }));
       inRouteTinItems.sort((a, b) => a.distAlong - b.distAlong);
@@ -689,7 +851,7 @@ export function runStage4RoutingAndTables(
         const vy = p.y - entry.y;
         const distAlong = vx * Lx + vy * Ly;
         const perpDist = Math.abs(-Ly * vx + Lx * vy);
-        return distAlong > rLen && distAlong <= rLen + overlapDistance && perpDist <= yBandTol * 1.8;
+        return distAlong > rLen && distAlong <= rLen + overlapDistance && perpDist <= straightPerpLimit * 1.4;
       });
       const overlapTins = tins
         .filter((tin) => {
@@ -698,7 +860,7 @@ export function runStage4RoutingAndTables(
           const vy = tin.y - entry.y;
           const distAlong = vx * Lx + vy * Ly;
           const perpDist = Math.abs(-Ly * vx + Lx * vy);
-          return distAlong > rLen && distAlong <= rLen + overlapDistance && perpDist <= yBandTol * 2.5;
+          return distAlong > rLen && distAlong <= rLen + overlapDistance && perpDist <= Math.max(yBandTol * 1.8, routeGap * 1.0);
         })
         .sort((a, b) => Math.hypot(a.x - exit.x, a.y - exit.y) - Math.hypot(b.x - exit.x, b.y - exit.y));
 
@@ -712,17 +874,14 @@ export function runStage4RoutingAndTables(
 
     const inRouteLc = lcGates.find((lc) => lc.x >= Math.min(entry.x, exit.x) && lc.x <= Math.max(entry.x, exit.x));
     const inRouteFm = foulingMarks.find(
-      (fm) =>
-        fm.x >= Math.min(entry.x, exit.x) &&
-        fm.x <= Math.max(entry.x, exit.x) &&
-        fm.y >= Math.min(entry.y, exit.y) - yBandTol &&
-        fm.y <= Math.max(entry.y, exit.y) + yBandTol
+      (fm) => isAlongCorridorRail(fm, 6 * localScale, 6 * localScale) || (isCrossoverOrLoopTurnout && bridge && isInBridgeBox(fm.x, fm.y))
     );
 
     forwardRoutes.push({
       entry,
       exit,
       enRouteTags: orderedTags,
+      oppEnRouteTags,
       segmentDistances,
       tagSequenceStr: seqParts.join(', '),
       distanceMeters,
@@ -746,6 +905,228 @@ export function runStage4RoutingAndTables(
         cand.id === primaryExit.id
     );
     return siblings.sort((a, b) => postRoleRank(a) - postRoleRank(b));
+  };
+
+  const pointBaseNum = (lbl: string): string => normalizePointLabel(lbl).replace(/[A-Z]+$/i, '');
+
+  const findTurnoutBridge = (
+    entry: DetectedSignal,
+    cand: DetectedSignal
+  ): TurnoutBridge | null => {
+    const railA = entry.hostRailId ? railById.get(entry.hostRailId) : undefined;
+    const railB = cand.hostRailId ? railById.get(cand.hostRailId) : undefined;
+    const yA = railA?.y ?? entry.y;
+    const yB = railB?.y ?? cand.y;
+    const yLow = Math.min(yA, yB);
+    const yHigh = Math.max(yA, yB);
+    const dyRails = yHigh - yLow;
+    const midX = (entry.x + cand.x) * 0.5;
+    const gap = Math.max(localGapY(midX, yA), localGapY(midX, yB), 16);
+    if (dyRails < gap * 0.42 || dyRails > Math.max(gap * 3.8, yBandTol * 4.5)) return null;
+
+    const dirSign = entry.facing === 'RIGHT' ? 1 : -1;
+    const minEntryFwdSlack = Math.max(3 * localScale, 3.0);
+    const xMin = Math.min(entry.x, cand.x) - 10 * scaleFactor;
+    const xMax = Math.max(entry.x, cand.x) + 10 * scaleFactor;
+
+    const corridorDiags = turnoutJunctions
+      .filter((tj) => {
+        if (tj.mx < xMin || tj.mx > xMax) return false;
+        if (Math.abs(tj.y2 - tj.y1) < Math.max(2.8 * localScale, gap * 0.14)) return false;
+        const dMinY = Math.min(tj.y1, tj.y2);
+        const dMaxY = Math.max(tj.y1, tj.y2);
+        return dMaxY >= yLow - gap * 0.35 && dMinY <= yHigh + gap * 0.35;
+      })
+      .sort((a, b) => a.mx - b.mx);
+
+    const corridorPoints = points.filter(
+      (p) => p.x >= xMin && p.x <= xMax && p.y >= yLow - gap * 0.55 && p.y <= yHigh + gap * 0.55
+    );
+
+    const diagForwardStep = (tj: typeof corridorDiags[number]): number => {
+      const xAtLowY = tj.y1 <= tj.y2 ? tj.x1 : tj.x2;
+      const xAtHighY = tj.y1 <= tj.y2 ? tj.x2 : tj.x1;
+      const dxAB = yB >= yA ? xAtHighY - xAtLowY : xAtLowY - xAtHighY;
+      return dirSign * dxAB;
+    };
+    const diagEndOnRail = (tj: typeof corridorDiags[number], targetY: number): number =>
+      Math.abs(tj.y1 - targetY) <= Math.abs(tj.y2 - targetY) ? tj.x1 : tj.x2;
+
+    const extractDiagBridgeXs = (diags: typeof corridorDiags): { entryBridgeX: number; exitBridgeX: number } => {
+      const yBucket = Math.max(2 * localScale, gap * 0.16);
+      const sortedA = [...diags].sort((a, b) => {
+        const dA = Math.min(Math.abs(a.y1 - yA), Math.abs(a.y2 - yA));
+        const dB = Math.min(Math.abs(b.y1 - yA), Math.abs(b.y2 - yA));
+        const bucketDiff = Math.round(dA / yBucket) - Math.round(dB / yBucket);
+        if (bucketDiff !== 0) return bucketDiff;
+        return dirSign * (diagEndOnRail(a, yA) - diagEndOnRail(b, yA));
+      });
+      const sortedB = [...diags].sort((a, b) => {
+        const dA = Math.min(Math.abs(a.y1 - yB), Math.abs(a.y2 - yB));
+        const dB = Math.min(Math.abs(b.y1 - yB), Math.abs(b.y2 - yB));
+        const bucketDiff = Math.round(dA / yBucket) - Math.round(dB / yBucket);
+        if (bucketDiff !== 0) return bucketDiff;
+        return dirSign * (diagEndOnRail(b, yB) - diagEndOnRail(a, yB));
+      });
+      return {
+        entryBridgeX: diagEndOnRail(sortedA[0], yA),
+        exitBridgeX: diagEndOnRail(sortedB[0], yB),
+      };
+    };
+
+    // 1. Contiguous forward diagonal turnout chain spanning yLow <-> yHigh
+    const maxClusterStepX = Math.max(45 * localScale, gap * 1.45);
+    let idx = 0;
+    while (idx < corridorDiags.length) {
+      let j = idx + 1;
+      while (j < corridorDiags.length && corridorDiags[j].mx - corridorDiags[j - 1].mx <= maxClusterStepX) {
+        j++;
+      }
+      const fwdClusterDiags = corridorDiags.slice(idx, j).filter((d) => diagForwardStep(d) >= -gap * 0.12);
+      if (fwdClusterDiags.length === 0) {
+        idx = j;
+        continue;
+      }
+
+      const cMinX = Math.min(...fwdClusterDiags.map((d) => Math.min(d.x1, d.x2)));
+      const cMaxX = Math.max(...fwdClusterDiags.map((d) => Math.max(d.x1, d.x2)));
+      const yIntervals: Array<[number, number]> = fwdClusterDiags
+        .map((d): [number, number] => [Math.min(d.y1, d.y2), Math.max(d.y1, d.y2)])
+        .sort((a, b) => a[0] - b[0]);
+      const cMinY = yIntervals[0][0];
+      const cMaxY = Math.max(...yIntervals.map((iv) => iv[1]));
+
+      if (cMinY <= yLow + gap * 0.58 && cMaxY >= yHigh - gap * 0.58) {
+        let curCoverY = yLow + gap * 0.45;
+        let maxUnbridged = 0;
+        for (const [sY, eY] of yIntervals) {
+          if (sY > curCoverY) maxUnbridged = Math.max(maxUnbridged, sY - curCoverY);
+          curCoverY = Math.max(curCoverY, eY);
+        }
+        if (yHigh - gap * 0.45 > curCoverY) {
+          maxUnbridged = Math.max(maxUnbridged, yHigh - gap * 0.45 - curCoverY);
+        }
+        const matchedPts = corridorPoints
+          .filter((p) => p.x >= cMinX - gap * 1.4 && p.x <= cMaxX + gap * 1.4)
+          .sort((a, b) => (entry.facing === 'RIGHT' ? a.x - b.x : b.x - a.x));
+        const ptNearCluster = matchedPts.length > 0;
+        if (points.length > 0 && !ptNearCluster) {
+          idx = j;
+          continue;
+        }
+        const { entryBridgeX, exitBridgeX } = extractDiagBridgeXs(fwdClusterDiags);
+        if (
+          dirSign * (entryBridgeX - entry.x) < -minEntryFwdSlack ||
+          dirSign * (cand.x - exitBridgeX) < -minEntryFwdSlack ||
+          dirSign * (exitBridgeX - entryBridgeX) < -gap * 0.15
+        ) {
+          idx = j;
+          continue;
+        }
+        if (dyRails <= gap * 1.48 || maxUnbridged <= gap * 0.72 || ptNearCluster) {
+          return {
+            bridgeX: entryBridgeX,
+            entryBridgeX,
+            exitBridgeX,
+            strongGeomAndPoint: ptNearCluster,
+          };
+        }
+      }
+      idx = j;
+    }
+
+    // 2. Paired crossover point labels (e.g. 30A/30B or twin points with forward diagonal segment)
+    const maxPairDx = Math.max(120 * localScale, gap * 3.8);
+    for (let a = 0; a < corridorPoints.length; a++) {
+      for (let b = a + 1; b < corridorPoints.length; b++) {
+        const pa = corridorPoints[a];
+        const pb = corridorPoints[b];
+        if (Math.abs(pa.x - pb.x) > maxPairDx) continue;
+        const pLow = Math.min(pa.y, pb.y);
+        const pHigh = Math.max(pa.y, pb.y);
+        if (pLow > yLow + gap * 0.62 || pHigh < yHigh - gap * 0.62) continue;
+        const baseA = pointBaseNum(pa.label);
+        const baseB = pointBaseNum(pb.label);
+        const pairedBase = Boolean(baseA && baseB && baseA === baseB);
+        const pMinX = Math.min(pa.x, pb.x);
+        const pMaxX = Math.max(pa.x, pb.x);
+        const diagsBetween = corridorDiags.filter((d) => d.mx >= pMinX - gap * 1.8 && d.mx <= pMaxX + gap * 1.8);
+        if (diagsBetween.length > 0) {
+          const fwdBetween = diagsBetween.filter((d) => diagForwardStep(d) >= -gap * 0.12);
+          if (fwdBetween.length === 0) continue;
+          const { entryBridgeX, exitBridgeX } = extractDiagBridgeXs(fwdBetween);
+          if (
+            dirSign * (entryBridgeX - entry.x) < -minEntryFwdSlack ||
+            dirSign * (cand.x - exitBridgeX) < -minEntryFwdSlack ||
+            dirSign * (exitBridgeX - entryBridgeX) < -gap * 0.15
+          ) {
+            continue;
+          }
+          return {
+            bridgeX: entryBridgeX,
+            entryBridgeX,
+            exitBridgeX,
+            strongGeomAndPoint: true,
+          };
+        }
+        if (pairedBase) {
+          const ptNearA = Math.abs(pa.y - yA) <= Math.abs(pb.y - yA) ? pa : pb;
+          const ptNearB = ptNearA === pa ? pb : pa;
+          if (
+            dirSign * (ptNearA.x - entry.x) < -gap * 0.45 ||
+            dirSign * (cand.x - ptNearB.x) < -gap * 0.45 ||
+            dirSign * (ptNearB.x - ptNearA.x) < -gap * 0.65
+          ) {
+            continue;
+          }
+          return {
+            bridgeX: ptNearA.x,
+            entryBridgeX: ptNearA.x,
+            exitBridgeX: ptNearB.x,
+            strongGeomAndPoint: true,
+          };
+        }
+      }
+    }
+
+    // 3. Adjacent rail single-point turnout (loop/siding/adjacent main with forward diag or bounded rail end)
+    if (dyRails <= gap * 1.48) {
+      for (const p of corridorPoints) {
+        if (p.y < yLow - gap * 0.48 || p.y > yHigh + gap * 0.48) continue;
+        if (dirSign * (p.x - entry.x) < -minEntryFwdSlack || dirSign * (cand.x - p.x) < -minEntryFwdSlack) continue;
+        const nearbyDiags = corridorDiags.filter((d) => Math.abs(d.mx - p.x) <= Math.max(110 * localScale, gap * 2.6));
+        const fwdNearbyDiags = nearbyDiags.filter((d) => diagForwardStep(d) >= -gap * 0.12);
+        if (nearbyDiags.length > 0 && fwdNearbyDiags.length === 0) continue;
+        const diagNearby = fwdNearbyDiags.length > 0;
+        const loopTagged =
+          entry.line.includes('LOOP') ||
+          cand.line.includes('LOOP') ||
+          entry.line.includes('SIDING') ||
+          cand.line.includes('SIDING');
+        const finiteEndNearPoint =
+          (railA && (Math.abs(railA.minX - p.x) <= gap * 3.2 || Math.abs(railA.maxX - p.x) <= gap * 3.2)) ||
+          (railB && (Math.abs(railB.minX - p.x) <= gap * 3.2 || Math.abs(railB.maxX - p.x) <= gap * 3.2));
+        if (diagNearby || loopTagged || finiteEndNearPoint) {
+          const xs = diagNearby
+            ? extractDiagBridgeXs(fwdNearbyDiags)
+            : { entryBridgeX: p.x, exitBridgeX: p.x };
+          if (
+            dirSign * (xs.entryBridgeX - entry.x) < -minEntryFwdSlack ||
+            dirSign * (cand.x - xs.exitBridgeX) < -minEntryFwdSlack
+          ) {
+            continue;
+          }
+          return {
+            bridgeX: xs.entryBridgeX,
+            entryBridgeX: xs.entryBridgeX,
+            exitBridgeX: xs.exitBridgeX,
+            strongGeomAndPoint: diagNearby,
+          };
+        }
+      }
+    }
+
+    return null;
   };
 
   for (const entry of runningSignals) {
@@ -774,16 +1155,18 @@ export function runStage4RoutingAndTables(
       }
       if (entry.isCallingOn && Math.abs(cand.x - entry.x) < 25 * localScale) return false;
       if (cand.facing !== 'UNKNOWN' && cand.facing !== entry.facing) return false;
-      if (Math.abs(cand.y - entry.y) > yBandTol) return false;
+      if (!isSameLogicalRail(cand, entry)) return false;
       return entry.facing === 'RIGHT' ? cand.x > entry.x + 8 : cand.x < entry.x - 8;
     });
 
+    let straightExitX: number | undefined;
     if (downstreamCandidates.length > 0) {
       downstreamCandidates.sort((a, b) => {
         const linePenaltyA = a.line === entry.line ? 0 : 12 * localScale;
         const linePenaltyB = b.line === entry.line ? 0 : 12 * localScale;
         return Math.abs(a.x - entry.x) + linePenaltyA - (Math.abs(b.x - entry.x) + linePenaltyB);
       });
+      straightExitX = downstreamCandidates[0].x;
       const exitSiblings = getCoLocatedExitSignals(downstreamCandidates[0]);
       if (entry.isCallingOn) {
         const stopExit = exitSiblings.find((ex) => ex.sectionType === 'Station Section') || exitSiblings[0];
@@ -793,46 +1176,82 @@ export function runStage4RoutingAndTables(
           buildRouteBetween(entry, exitSig, false);
         }
       }
-    } else if (entry.line.includes('LOOP')) {
-      const convergingCandidates = nonCallingSignals.filter((cand) => {
-        if (cand.id === entry.id || cand.line.includes('LOOP')) return false;
-        if (cand.facing !== 'UNKNOWN' && cand.facing !== entry.facing) return false;
-        if (Math.abs(cand.y - entry.y) > yBandTol * 3.0) return false;
-        const ahead = entry.facing === 'RIGHT' ? cand.x > entry.x + 8 : cand.x < entry.x - 8;
-        if (!ahead) return false;
-        return points.some(
-          (p) =>
-            p.x >= Math.min(entry.x, cand.x) - 10 &&
-            p.x <= Math.max(entry.x, cand.x) + 10 &&
-            p.y >= Math.min(entry.y, cand.y) - yBandTol &&
-            p.y <= Math.max(entry.y, cand.y) + yBandTol
+    } else if (!entry.isCallingOn && (entry.sectionType === 'Station Section' || entry.line.includes('LOOP'))) {
+      // Converging route off a finite loop / siding / stub rail onto an adjacent continuing rail via turnout bridge
+      const railA = entry.hostRailId ? railById.get(entry.hostRailId) : undefined;
+      const isLoopEntry = entry.line.includes('LOOP') || entry.line.includes('SIDING');
+      const convergingPairs: Array<{ cand: DetectedSignal; bridge: TurnoutBridge }> = [];
+      for (const cand of nonCallingSignals) {
+        if (cand.id === entry.id || cand.isDotted) continue;
+        if (entry.postGroupId && cand.postGroupId && cand.postGroupId === entry.postGroupId) continue;
+        if (isSameLogicalRail(entry, cand)) continue;
+        if (cand.facing !== 'UNKNOWN' && cand.facing !== entry.facing) continue;
+        const ahead =
+          entry.facing === 'RIGHT'
+            ? cand.x > entry.x + Math.max(12 * localScale, 8)
+            : cand.x < entry.x - Math.max(12 * localScale, 8);
+        if (!ahead) continue;
+        const bridge = findTurnoutBridge(entry, cand);
+        if (!bridge) continue;
+        const railTerminatesAhead = railA
+          ? entry.facing === 'RIGHT'
+            ? railA.maxX < Math.max(cand.x, yardMaxX - 18 * localScale)
+            : railA.minX > Math.min(cand.x, yardMinX + 18 * localScale)
+          : false;
+        if (isLoopEntry || railTerminatesAhead || bridge.strongGeomAndPoint) {
+          convergingPairs.push({ cand, bridge });
+        }
+      }
+      if (convergingPairs.length > 0) {
+        convergingPairs.sort(
+          (a, b) =>
+            Math.hypot(a.cand.x - entry.x, a.cand.y - entry.y) -
+            Math.hypot(b.cand.x - entry.x, b.cand.y - entry.y)
         );
-      });
-      if (convergingCandidates.length > 0) {
-        convergingCandidates.sort((a, b) => Math.hypot(a.x - entry.x, a.y - entry.y) - Math.hypot(b.x - entry.x, b.y - entry.y));
-        for (const exitSig of getCoLocatedExitSignals(convergingCandidates[0])) {
-          buildRouteBetween(entry, exitSig, true);
+        for (const exitSig of getCoLocatedExitSignals(convergingPairs[0].cand)) {
+          buildRouteBetween(entry, exitSig, true, convergingPairs[0].bridge);
         }
       }
     }
 
-    if (!entry.line.includes('LOOP') && !entry.isCallingOn && entry.sectionType === 'Station Section') {
-      const divergingLoopTargets = nonCallingSignals.filter((cand) => {
-        if (cand.id === entry.id || !cand.line.includes('LOOP')) return false;
-        if (cand.facing !== 'UNKNOWN' && cand.facing !== entry.facing) return false;
-        if (Math.abs(cand.y - entry.y) > yBandTol * 3.0) return false;
-        const ahead = entry.facing === 'RIGHT' ? cand.x > entry.x + 20 : cand.x < entry.x - 20;
-        if (!ahead) return false;
-        return points.some(
-          (p) =>
-            p.x >= Math.min(entry.x, cand.x) &&
-            p.x <= Math.max(entry.x, cand.x) &&
-            p.y >= Math.min(entry.y, cand.y) - yBandTol &&
-            p.y <= Math.max(entry.y, cand.y) + yBandTol
-        );
-      });
-      for (const loopTarget of divergingLoopTargets) {
-        buildRouteBetween(entry, loopTarget, true);
+    if (!entry.isCallingOn && entry.sectionType === 'Station Section') {
+      // Diverging / crossover routes across connected rails via Turnout / Point bridge (nearest post per target rail)
+      const bestByTargetRail = new Map<string, { cand: DetectedSignal; bridge: TurnoutBridge; distX: number }>();
+      for (const cand of nonCallingSignals) {
+        if (cand.id === entry.id || cand.isDotted || cand.sectionType !== 'Station Section') continue;
+        if (entry.postGroupId && cand.postGroupId && cand.postGroupId === entry.postGroupId) continue;
+        if (isSameLogicalRail(entry, cand)) continue;
+        if (cand.facing !== 'UNKNOWN' && cand.facing !== entry.facing) continue;
+        const ahead =
+          entry.facing === 'RIGHT'
+            ? cand.x > entry.x + Math.max(15 * localScale, 15)
+            : cand.x < entry.x - Math.max(15 * localScale, 15);
+        if (!ahead) continue;
+        const bridge = findTurnoutBridge(entry, cand);
+        if (!bridge) continue;
+        if (straightExitX !== undefined) {
+          const tightBeforeSlack = Math.max(2.5 * localScale, 2.5);
+          const beforeStraight =
+            entry.facing === 'RIGHT'
+              ? bridge.entryBridgeX <= straightExitX + tightBeforeSlack
+              : bridge.entryBridgeX >= straightExitX - tightBeforeSlack;
+          if (!beforeStraight) continue;
+        }
+        const candY = resolveRailY(cand);
+        const candGap = Math.max(localGapY(cand.x, candY), 16);
+        const railKey = cand.hostRailId
+          ? `RAIL#${cand.hostRailId}`
+          : `Y@${Math.round(candY / Math.max(12 * localScale, candGap * 0.48))}`;
+        const distX = Math.abs(cand.x - entry.x);
+        const prev = bestByTargetRail.get(railKey);
+        if (!prev || distX < prev.distX) {
+          bestByTargetRail.set(railKey, { cand, bridge, distX });
+        }
+      }
+      for (const { cand, bridge } of bestByTargetRail.values()) {
+        for (const exitSig of getCoLocatedExitSignals(cand)) {
+          buildRouteBetween(entry, exitSig, true, bridge);
+        }
       }
     }
   }
@@ -924,16 +1343,37 @@ export function runStage4RoutingAndTables(
     t1No++;
   }
 
-  let lssRoutes = forwardRoutes.filter((r) => r.entry.isLss && !r.entry.isCallingOn);
-  if (lssRoutes.length === 0) {
-    const nonCalling = forwardRoutes.filter((r) => !r.entry.isCallingOn);
-    const leftExits = nonCalling.filter((r) => r.entry.facing === 'LEFT').sort((a, b) => a.entry.x - b.entry.x);
-    const rightExits = nonCalling.filter((r) => r.entry.facing === 'RIGHT').sort((a, b) => b.entry.x - a.entry.x);
-    const candidates: CorridorRoute[] = [];
-    if (leftExits.length > 0) candidates.push(leftExits[0]);
-    if (rightExits.length > 0) candidates.push(rightExits[0]);
-    lssRoutes = candidates;
-  }
+  const rawLssRoutes = forwardRoutes.filter((r) => r.entry.isLss && !r.entry.isCallingOn);
+  const pickPreferredLssForFacing = (facing: 'RIGHT' | 'LEFT'): CorridorRoute[] => {
+    const facingLss = rawLssRoutes.filter((r) => r.entry.facing === facing);
+    if (facingLss.length > 0) {
+      const stationLss = facingLss.filter((r) => r.entry.sectionType === 'Station Section');
+      const pool = stationLss.length > 0 ? stationLss : facingLss;
+      const straightMainLss = pool.filter(
+        (r) => !r.isCrossoverOrLoopTurnout && !r.entry.line.includes('LOOP') && !r.entry.line.includes('SIDING')
+      );
+      if (straightMainLss.length > 0) return straightMainLss;
+      const straightLss = pool.filter((r) => !r.isCrossoverOrLoopTurnout);
+      return straightLss.length > 0 ? straightLss : pool;
+    }
+    const nonCalling = forwardRoutes.filter((r) => !r.entry.isCallingOn && r.entry.facing === facing);
+    const straightExitingToBlock = nonCalling
+      .filter(
+        (r) =>
+          !r.isCrossoverOrLoopTurnout &&
+          r.entry.sectionType === 'Station Section' &&
+          (r.exit.sectionType === 'Absolute Block' || r.exit.isDotted)
+      )
+      .sort((a, b) => (facing === 'LEFT' ? a.entry.x - b.entry.x : b.entry.x - a.entry.x));
+    if (straightExitingToBlock.length > 0) return [straightExitingToBlock[0]];
+    const straightSorted = nonCalling
+      .filter((r) => !r.isCrossoverOrLoopTurnout)
+      .sort((a, b) => (facing === 'LEFT' ? a.entry.x - b.entry.x : b.entry.x - a.entry.x));
+    if (straightSorted.length > 0) return [straightSorted[0]];
+    const fallbackSorted = nonCalling.sort((a, b) => (facing === 'LEFT' ? a.entry.x - b.entry.x : b.entry.x - a.entry.x));
+    return fallbackSorted.length > 0 ? [fallbackSorted[0]] : [];
+  };
+  const lssRoutes: CorridorRoute[] = [...pickPreferredLssForFacing('LEFT'), ...pickPreferredLssForFacing('RIGHT')];
   for (let i = 0; i < lssRoutes.length; i++) {
     const r = lssRoutes[i];
     const movDir = r.entry.line.toUpperCase().includes('UP') ? 'UP' : 'Down';
@@ -1086,8 +1526,38 @@ export function runStage4RoutingAndTables(
     for (let i = 0; i < primaryRoutes.length; i++) {
       const r = primaryRoutes[i];
       const reversedTags = [...r.enRouteTags].reverse();
-      const tslEntryFoot = reversedTags[0];
-      const tslEnRoute = reversedTags.filter((t) => t.id !== r.entry.footTag?.id);
+      let tslEntryFoot: DetectedRfidTag | undefined = reversedTags[0];
+      let tslEnRoute: DetectedRfidTag[] = reversedTags.filter((t) => t.id !== r.entry.footTag?.id);
+
+      if (r.oppEnRouteTags.length >= 2) {
+        const exitGap = Math.max(localGapY(r.exit.x, resolveRailY(r.exit)), 16);
+        const nearExitOpp = r.oppEnRouteTags.find(
+          (t) => Math.abs(t.x - r.exit.x) <= Math.max(18 * localScale, exitGap * 0.65)
+        );
+        const oppEntryFoot = nearExitOpp || r.exit.footTag || r.oppEnRouteTags[0];
+        const oppList: DetectedRfidTag[] = [];
+        if (oppEntryFoot) oppList.push(oppEntryFoot);
+        for (const t of r.oppEnRouteTags) {
+          if (t.id !== oppEntryFoot?.id && t.id !== r.entry.footTag?.id && !oppList.some((o) => o.id === t.id)) {
+            oppList.push(t);
+          }
+        }
+        let oppTotalDist = 0;
+        let oppValid = oppList.length >= 2;
+        for (let k = 1; k < oppList.length; k++) {
+          const { segMeters } = computeConsecutiveTagDistance(oppList[k - 1], oppList[k]);
+          if (segMeters === null || segMeters > 1050) {
+            oppValid = false;
+            break;
+          }
+          oppTotalDist += segMeters;
+        }
+        if (oppValid && (r.distanceMeters === null || oppTotalDist >= r.distanceMeters * 0.45)) {
+          tslEntryFoot = oppEntryFoot;
+          tslEnRoute = oppList;
+        }
+      }
+
       const tslSeqParts: string[] = [];
       for (let k = 0; k < tslEnRoute.length; k++) {
         if (k === 0) {
