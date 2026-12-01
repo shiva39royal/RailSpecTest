@@ -385,7 +385,35 @@ export function runStage4RoutingAndTables(
   };
 
   const railById = new Map<number, TrackRail>();
-  for (const tr of trackRails) railById.set(tr.railId, tr);
+  const logicalRailIdMap = new Map<number, number>();
+  const parentOfRail = new Map<number, number>();
+  for (const tr of trackRails) {
+    railById.set(tr.railId, tr);
+    parentOfRail.set(tr.railId, tr.railId);
+  }
+  const findLogicalRoot = (id: number): number => {
+    let cur = id;
+    while (parentOfRail.get(cur) !== cur) {
+      cur = parentOfRail.get(cur) ?? cur;
+    }
+    return cur;
+  };
+  for (let i = 0; i < trackRails.length; i++) {
+    for (let j = i + 1; j < trackRails.length; j++) {
+      const rA = trackRails[i];
+      const rB = trackRails[j];
+      const midX = (Math.max(rA.minX, rB.minX) + Math.min(rA.maxX, rB.maxX)) * 0.5;
+      const gap = Math.max(localGapY(midX, rA.y), localGapY(midX, rB.y), 16);
+      const overlapX = Math.min(rA.maxX, rB.maxX) - Math.max(rA.minX, rB.minX);
+      const minSpan = Math.min(rA.maxX - rA.minX, rB.maxX - rB.minX);
+      if (Math.abs(rA.y - rB.y) <= Math.max(4 * localScale, gap * 0.24) && overlapX < minSpan * 0.35) {
+        const ra = findLogicalRoot(rA.railId);
+        const rb = findLogicalRoot(rB.railId);
+        if (ra !== rb) parentOfRail.set(Math.max(ra, rb), Math.min(ra, rb));
+      }
+    }
+  }
+  for (const tr of trackRails) logicalRailIdMap.set(tr.railId, findLogicalRoot(tr.railId));
 
   const resolveRailY = (item: { y: number; hostRailId?: number }): number =>
     (item.hostRailId ? railById.get(item.hostRailId)?.y : undefined) ?? item.y;
@@ -397,29 +425,20 @@ export function runStage4RoutingAndTables(
     const midX = (a.x + b.x) * 0.5;
     const gap = Math.max(localGapY(midX, a.y), localGapY(midX, b.y), 16);
     if (a.hostRailId && b.hostRailId) {
-      if (a.hostRailId === b.hostRailId) return true;
-      const rA = railById.get(a.hostRailId);
-      const rB = railById.get(b.hostRailId);
-      if (rA && rB) {
-        const overlapX = Math.min(rA.maxX, rB.maxX) - Math.max(rA.minX, rB.minX);
-        const minSpan = Math.min(rA.maxX - rA.minX, rB.maxX - rB.minX);
-        if (Math.abs(rA.y - rB.y) <= Math.max(4 * localScale, gap * 0.24) && overlapX < minSpan * 0.35) {
-          return true;
-        }
-        return false;
-      }
+      return (
+        (logicalRailIdMap.get(a.hostRailId) ?? a.hostRailId) ===
+        (logicalRailIdMap.get(b.hostRailId) ?? b.hostRailId)
+      );
     }
     return Math.abs(a.y - b.y) <= Math.min(yBandTol * 0.9, Math.max(8 * localScale, gap * 0.56));
   };
 
-  // Group key splits generic MAIN LINE / unlabelled tracks by host rail so opposite directions order cleanly
+  // Always key tracks by physical logical rail so N parallel UP / DOWN lines stay strictly isolated
   const flowGroupKey = (s: DetectedSignal): string => {
-    if (s.line === 'MAIN LINE' || s.line.startsWith('TRACK_')) {
-      return s.hostRailId
-        ? `RAIL#${s.hostRailId}`
-        : `MAIN@${Math.round(s.y / Math.max(12 * localScale, localGapY(s.x, s.y) * 0.65))}`;
+    if (s.hostRailId) {
+      return `RAIL#${logicalRailIdMap.get(s.hostRailId) ?? s.hostRailId}`;
     }
-    return s.line;
+    return `${s.line}@${Math.round(s.y / Math.max(12 * localScale, localGapY(s.x, s.y) * 0.65))}`;
   };
 
   const groupTravelDir = new Map<string, 'RIGHT' | 'LEFT'>();
@@ -464,9 +483,16 @@ export function runStage4RoutingAndTables(
     const sameTrack = pool
       .filter((bt) => Math.abs(bt.y - routeY) <= bandLimit)
       .sort((a, b) => Math.abs(a.x - routeX) - Math.abs(b.x - routeX))[0];
-    const oppositeTrack = pool
-      .filter((bt) => Math.abs(bt.y - routeY) > bandLimit)
-      .sort((a, b) => Math.abs(a.x - (sameTrack?.x ?? routeX)) - Math.abs(b.x - (sameTrack?.x ?? routeX)))[0];
+    const oppCands = pool.filter((bt) => Math.abs(bt.y - routeY) > bandLimit);
+    const localGap = Math.max(localGapY(routeX, routeY), 16);
+    const nearbyOppCands = oppCands.filter((bt) => Math.abs(bt.y - routeY) <= Math.max(localGap * 2.2, bandLimit * 2.8));
+    const oppPool = nearbyOppCands.length > 0 ? nearbyOppCands : oppCands;
+    const oppositeTrack = oppPool.sort(
+      (a, b) =>
+        Math.abs(a.y - routeY) * 1.5 +
+        Math.abs(a.x - (sameTrack?.x ?? routeX)) -
+        (Math.abs(b.y - routeY) * 1.5 + Math.abs(b.x - (sameTrack?.x ?? routeX)))
+    )[0];
     return {
       blockTin: sameTrack?.label || '',
       adjacentTin: oppositeTrack?.label || '',
@@ -877,6 +903,17 @@ export function runStage4RoutingAndTables(
       (fm) => isAlongCorridorRail(fm, 6 * localScale, 6 * localScale) || (isCrossoverOrLoopTurnout && bridge && isInBridgeBox(fm.x, fm.y))
     );
 
+    const physDist = Math.hypot(exit.x - entry.x, exit.y - entry.y);
+    if (
+      entry.sectionType === 'Station Section' &&
+      !entry.isCallingOn &&
+      orderedTags.length < 2 &&
+      distanceMeters === 0 &&
+      physDist > 15 * localScale
+    ) {
+      return;
+    }
+
     forwardRoutes.push({
       entry,
       exit,
@@ -935,7 +972,8 @@ export function runStage4RoutingAndTables(
         if (Math.abs(tj.y2 - tj.y1) < Math.max(2.8 * localScale, gap * 0.14)) return false;
         const dMinY = Math.min(tj.y1, tj.y2);
         const dMaxY = Math.max(tj.y1, tj.y2);
-        return dMaxY >= yLow - gap * 0.35 && dMinY <= yHigh + gap * 0.35;
+        const yOverlap = Math.min(dMaxY, yHigh) - Math.max(dMinY, yLow);
+        return yOverlap >= Math.min(Math.abs(tj.y2 - tj.y1) * 0.4, gap * 0.22);
       })
       .sort((a, b) => a.mx - b.mx);
 
@@ -974,15 +1012,42 @@ export function runStage4RoutingAndTables(
       };
     };
 
-    // 1. Contiguous forward diagonal turnout chain spanning yLow <-> yHigh
+    // 1. Contiguous forward diagonal turnout chain spanning yLow <-> yHigh in travel order
     const maxClusterStepX = Math.max(45 * localScale, gap * 1.45);
+    const verifyOrderedLadder = (fwdDiags: typeof corridorDiags): boolean => {
+      if (dyRails <= gap * 1.48) return true;
+      const ordered = [...fwdDiags].sort((a, b) => dirSign * (a.mx - b.mx));
+      const goingDown = yB > yA;
+      const touchTolY = gap * 0.62;
+      let curY = yA;
+      let lastMx = -Infinity;
+      let started = false;
+      for (const d of ordered) {
+        const dMin = Math.min(d.y1, d.y2);
+        const dMax = Math.max(d.y1, d.y2);
+        const touchesCur =
+          (goingDown && dMin <= curY + touchTolY && dMax >= curY - touchTolY * 0.45 && dMax > curY) ||
+          (!goingDown && dMax >= curY - touchTolY && dMin <= curY + touchTolY * 0.45 && dMin < curY);
+        if (!touchesCur) continue;
+        const xDirMx = dirSign * d.mx;
+        if (started && xDirMx < lastMx - gap * 0.25) continue;
+        started = true;
+        lastMx = Math.max(lastMx, xDirMx);
+        curY = goingDown ? Math.max(curY, dMax) : Math.min(curY, dMin);
+        if (goingDown ? curY >= yB - touchTolY : curY <= yB + touchTolY) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     let idx = 0;
     while (idx < corridorDiags.length) {
       let j = idx + 1;
       while (j < corridorDiags.length && corridorDiags[j].mx - corridorDiags[j - 1].mx <= maxClusterStepX) {
         j++;
       }
-      const fwdClusterDiags = corridorDiags.slice(idx, j).filter((d) => diagForwardStep(d) >= -gap * 0.12);
+      const fwdClusterDiags = corridorDiags.slice(idx, j).filter((d) => diagForwardStep(d) >= -gap * 0.05);
       if (fwdClusterDiags.length === 0) {
         idx = j;
         continue;
@@ -1006,6 +1071,10 @@ export function runStage4RoutingAndTables(
         if (yHigh - gap * 0.45 > curCoverY) {
           maxUnbridged = Math.max(maxUnbridged, yHigh - gap * 0.45 - curCoverY);
         }
+        if (maxUnbridged > gap * 0.48 || !verifyOrderedLadder(fwdClusterDiags)) {
+          idx = j;
+          continue;
+        }
         const matchedPts = corridorPoints
           .filter((p) => p.x >= cMinX - gap * 1.4 && p.x <= cMaxX + gap * 1.4)
           .sort((a, b) => (entry.facing === 'RIGHT' ? a.x - b.x : b.x - a.x));
@@ -1023,7 +1092,7 @@ export function runStage4RoutingAndTables(
           idx = j;
           continue;
         }
-        if (dyRails <= gap * 1.48 || maxUnbridged <= gap * 0.72 || ptNearCluster) {
+        if (dyRails <= gap * 1.48 || maxUnbridged <= gap * 0.48 || ptNearCluster) {
           return {
             bridgeX: entryBridgeX,
             entryBridgeX,
@@ -1035,41 +1104,41 @@ export function runStage4RoutingAndTables(
       idx = j;
     }
 
-    // 2. Paired crossover point labels (e.g. 30A/30B or twin points with forward diagonal segment)
-    const maxPairDx = Math.max(120 * localScale, gap * 3.8);
-    for (let a = 0; a < corridorPoints.length; a++) {
-      for (let b = a + 1; b < corridorPoints.length; b++) {
-        const pa = corridorPoints[a];
-        const pb = corridorPoints[b];
-        if (Math.abs(pa.x - pb.x) > maxPairDx) continue;
-        const pLow = Math.min(pa.y, pb.y);
-        const pHigh = Math.max(pa.y, pb.y);
-        if (pLow > yLow + gap * 0.62 || pHigh < yHigh - gap * 0.62) continue;
-        const baseA = pointBaseNum(pa.label);
-        const baseB = pointBaseNum(pb.label);
-        const pairedBase = Boolean(baseA && baseB && baseA === baseB);
-        const pMinX = Math.min(pa.x, pb.x);
-        const pMaxX = Math.max(pa.x, pb.x);
-        const diagsBetween = corridorDiags.filter((d) => d.mx >= pMinX - gap * 1.8 && d.mx <= pMaxX + gap * 1.8);
-        if (diagsBetween.length > 0) {
-          const fwdBetween = diagsBetween.filter((d) => diagForwardStep(d) >= -gap * 0.12);
-          if (fwdBetween.length === 0) continue;
-          const { entryBridgeX, exitBridgeX } = extractDiagBridgeXs(fwdBetween);
-          if (
-            dirSign * (entryBridgeX - entry.x) < -minEntryFwdSlack ||
-            dirSign * (cand.x - exitBridgeX) < -minEntryFwdSlack ||
-            dirSign * (exitBridgeX - entryBridgeX) < -gap * 0.15
-          ) {
-            continue;
+    // 2. Paired same-base crossover point labels (e.g. 30A/30B across adjacent track gap <= 1.55 * gap)
+    if (dyRails <= gap * 1.55) {
+      const maxPairDx = Math.max(120 * localScale, gap * 3.8);
+      for (let a = 0; a < corridorPoints.length; a++) {
+        for (let b = a + 1; b < corridorPoints.length; b++) {
+          const pa = corridorPoints[a];
+          const pb = corridorPoints[b];
+          if (Math.abs(pa.x - pb.x) > maxPairDx) continue;
+          const baseA = pointBaseNum(pa.label);
+          const baseB = pointBaseNum(pb.label);
+          if (!baseA || !baseB || baseA !== baseB) continue;
+          const pLow = Math.min(pa.y, pb.y);
+          const pHigh = Math.max(pa.y, pb.y);
+          if (pLow > yLow + gap * 0.62 || pHigh < yHigh - gap * 0.62) continue;
+          const pMinX = Math.min(pa.x, pb.x);
+          const pMaxX = Math.max(pa.x, pb.x);
+          const diagsBetween = corridorDiags.filter((d) => d.mx >= pMinX - gap * 1.8 && d.mx <= pMaxX + gap * 1.8);
+          if (diagsBetween.length > 0) {
+            const fwdBetween = diagsBetween.filter((d) => diagForwardStep(d) >= -gap * 0.05);
+            if (fwdBetween.length === 0) continue;
+            const { entryBridgeX, exitBridgeX } = extractDiagBridgeXs(fwdBetween);
+            if (
+              dirSign * (entryBridgeX - entry.x) < -minEntryFwdSlack ||
+              dirSign * (cand.x - exitBridgeX) < -minEntryFwdSlack ||
+              dirSign * (exitBridgeX - entryBridgeX) < -gap * 0.15
+            ) {
+              continue;
+            }
+            return {
+              bridgeX: entryBridgeX,
+              entryBridgeX,
+              exitBridgeX,
+              strongGeomAndPoint: true,
+            };
           }
-          return {
-            bridgeX: entryBridgeX,
-            entryBridgeX,
-            exitBridgeX,
-            strongGeomAndPoint: true,
-          };
-        }
-        if (pairedBase) {
           const ptNearA = Math.abs(pa.y - yA) <= Math.abs(pb.y - yA) ? pa : pb;
           const ptNearB = ptNearA === pa ? pb : pa;
           if (
@@ -1089,24 +1158,25 @@ export function runStage4RoutingAndTables(
       }
     }
 
-    // 3. Adjacent rail single-point turnout (loop/siding/adjacent main with forward diag or bounded rail end)
+    // 3. Adjacent rail single-point turnout (loop/siding/adjacent main with strictly interior forward diag or bounded rail end)
     if (dyRails <= gap * 1.48) {
+      const sameCorridorSystem = entry.line.includes('MMTS') === cand.line.includes('MMTS');
       for (const p of corridorPoints) {
         if (p.y < yLow - gap * 0.48 || p.y > yHigh + gap * 0.48) continue;
         if (dirSign * (p.x - entry.x) < -minEntryFwdSlack || dirSign * (cand.x - p.x) < -minEntryFwdSlack) continue;
-        const nearbyDiags = corridorDiags.filter((d) => Math.abs(d.mx - p.x) <= Math.max(110 * localScale, gap * 2.6));
-        const fwdNearbyDiags = nearbyDiags.filter((d) => diagForwardStep(d) >= -gap * 0.12);
+        const nearbyDiags = corridorDiags.filter((d) => {
+          if (Math.abs(d.mx - p.x) > Math.max(110 * localScale, gap * 2.6)) return false;
+          const dMin = Math.min(d.y1, d.y2);
+          const dMax = Math.max(d.y1, d.y2);
+          return Math.min(dMax, yHigh) - Math.max(dMin, yLow) >= Math.min(Math.abs(d.y2 - d.y1) * 0.5, gap * 0.25);
+        });
+        const fwdNearbyDiags = nearbyDiags.filter((d) => diagForwardStep(d) >= -gap * 0.05);
         if (nearbyDiags.length > 0 && fwdNearbyDiags.length === 0) continue;
         const diagNearby = fwdNearbyDiags.length > 0;
-        const loopTagged =
-          entry.line.includes('LOOP') ||
-          cand.line.includes('LOOP') ||
-          entry.line.includes('SIDING') ||
-          cand.line.includes('SIDING');
         const finiteEndNearPoint =
           (railA && (Math.abs(railA.minX - p.x) <= gap * 3.2 || Math.abs(railA.maxX - p.x) <= gap * 3.2)) ||
           (railB && (Math.abs(railB.minX - p.x) <= gap * 3.2 || Math.abs(railB.maxX - p.x) <= gap * 3.2));
-        if (diagNearby || loopTagged || finiteEndNearPoint) {
+        if (diagNearby || (finiteEndNearPoint && sameCorridorSystem)) {
           const xs = diagNearby
             ? extractDiagBridgeXs(fwdNearbyDiags)
             : { entryBridgeX: p.x, exitBridgeX: p.x };
@@ -1198,7 +1268,7 @@ export function runStage4RoutingAndTables(
             ? railA.maxX < Math.max(cand.x, yardMaxX - 18 * localScale)
             : railA.minX > Math.min(cand.x, yardMinX + 18 * localScale)
           : false;
-        if (isLoopEntry || railTerminatesAhead || bridge.strongGeomAndPoint) {
+        if (isLoopEntry || railTerminatesAhead) {
           convergingPairs.push({ cand, bridge });
         }
       }
@@ -1344,36 +1414,64 @@ export function runStage4RoutingAndTables(
   }
 
   const rawLssRoutes = forwardRoutes.filter((r) => r.entry.isLss && !r.entry.isCallingOn);
-  const pickPreferredLssForFacing = (facing: 'RIGHT' | 'LEFT'): CorridorRoute[] => {
+  const pickLssForFacing = (facing: 'RIGHT' | 'LEFT'): CorridorRoute[] => {
     const facingLss = rawLssRoutes.filter((r) => r.entry.facing === facing);
+    const chosen: CorridorRoute[] = [];
+    const chosenCorridors = new Set<string>();
+    const addRoute = (r: CorridorRoute) => {
+      const fk = `${flowGroupKey(r.entry)}|${r.entry.facing}`;
+      if (chosen.some((ex) => ex.entry.label.toUpperCase() === r.entry.label.toUpperCase())) return;
+      chosenCorridors.add(fk);
+      chosen.push(r);
+    };
+
     if (facingLss.length > 0) {
       const stationLss = facingLss.filter((r) => r.entry.sectionType === 'Station Section');
       const pool = stationLss.length > 0 ? stationLss : facingLss;
       const straightMainLss = pool.filter(
         (r) => !r.isCrossoverOrLoopTurnout && !r.entry.line.includes('LOOP') && !r.entry.line.includes('SIDING')
       );
-      if (straightMainLss.length > 0) return straightMainLss;
-      const straightLss = pool.filter((r) => !r.isCrossoverOrLoopTurnout);
-      return straightLss.length > 0 ? straightLss : pool;
+      const preferred = straightMainLss.length > 0 ? straightMainLss : pool.filter((r) => !r.isCrossoverOrLoopTurnout);
+      for (const r of preferred.length > 0 ? preferred : pool) addRoute(r);
     }
-    const nonCalling = forwardRoutes.filter((r) => !r.entry.isCallingOn && r.entry.facing === facing);
-    const straightExitingToBlock = nonCalling
-      .filter(
-        (r) =>
-          !r.isCrossoverOrLoopTurnout &&
-          r.entry.sectionType === 'Station Section' &&
-          (r.exit.sectionType === 'Absolute Block' || r.exit.isDotted)
-      )
-      .sort((a, b) => (facing === 'LEFT' ? a.entry.x - b.entry.x : b.entry.x - a.entry.x));
-    if (straightExitingToBlock.length > 0) return [straightExitingToBlock[0]];
-    const straightSorted = nonCalling
-      .filter((r) => !r.isCrossoverOrLoopTurnout)
-      .sort((a, b) => (facing === 'LEFT' ? a.entry.x - b.entry.x : b.entry.x - a.entry.x));
-    if (straightSorted.length > 0) return [straightSorted[0]];
-    const fallbackSorted = nonCalling.sort((a, b) => (facing === 'LEFT' ? a.entry.x - b.entry.x : b.entry.x - a.entry.x));
-    return fallbackSorted.length > 0 ? [fallbackSorted[0]] : [];
+
+    // Select per independent running main corridor exiting to a block section (handles multi-UP/multi-DOWN)
+    const nonCalling = forwardRoutes.filter(
+      (r) =>
+        !r.entry.isCallingOn &&
+        r.entry.facing === facing &&
+        !r.isCrossoverOrLoopTurnout &&
+        !r.entry.line.includes('LOOP') &&
+        !r.entry.line.includes('SIDING')
+    );
+    const byCorridor = new Map<string, CorridorRoute[]>();
+    for (const r of nonCalling) {
+      const fk = `${flowGroupKey(r.entry)}|${r.entry.facing}`;
+      if (chosenCorridors.has(fk)) continue;
+      const list = byCorridor.get(fk) || [];
+      list.push(r);
+      byCorridor.set(fk, list);
+    }
+    if (chosen.length === 0 || byCorridor.size > 0) {
+      for (const cRoutes of byCorridor.values()) {
+        const exitingToBlock = cRoutes
+          .filter(
+            (r) =>
+              r.entry.sectionType === 'Station Section' &&
+              (r.exit.sectionType === 'Absolute Block' || r.exit.isDotted)
+          )
+          .sort((a, b) => (facing === 'LEFT' ? a.entry.x - b.entry.x : b.entry.x - a.entry.x));
+        if (exitingToBlock.length > 0) {
+          addRoute(exitingToBlock[0]);
+        } else if (chosen.length === 0) {
+          const sorted = [...cRoutes].sort((a, b) => (facing === 'LEFT' ? a.entry.x - b.entry.x : b.entry.x - a.entry.x));
+          if (sorted.length > 0) addRoute(sorted[0]);
+        }
+      }
+    }
+    return chosen;
   };
-  const lssRoutes: CorridorRoute[] = [...pickPreferredLssForFacing('LEFT'), ...pickPreferredLssForFacing('RIGHT')];
+  const lssRoutes: CorridorRoute[] = [...pickLssForFacing('LEFT'), ...pickLssForFacing('RIGHT')];
   for (let i = 0; i < lssRoutes.length; i++) {
     const r = lssRoutes[i];
     const movDir = r.entry.line.toUpperCase().includes('UP') ? 'UP' : 'Down';
@@ -1410,19 +1508,20 @@ export function runStage4RoutingAndTables(
 
   const stationRangeTags = [...rfidTags].filter((t) => !t.isDotted && t.roleCode !== 'A').sort((a, b) => a.x - b.x);
   const boundaryTags: Array<{ tag: DetectedRfidTag; adjName: string }> = [];
-  for (const dir of ['Nominal', 'Reverse'] as const) {
-    const dirTags = stationRangeTags.filter((t) => t.directionLabel === dir);
-    if (dirTags.length > 0) {
-      boundaryTags.push({ tag: dirTags[0], adjName: leftAdjStation?.name || 'Adjacent Station (Left)' });
-      if (dirTags.length > 1) {
-        boundaryTags.push({ tag: dirTags[dirTags.length - 1], adjName: rightAdjStation?.name || 'Adjacent Station (Right)' });
-      }
-    }
+  const tagsByCorridor = new Map<string, DetectedRfidTag[]>();
+  for (const t of stationRangeTags) {
+    const corrKey = t.hostRailId
+      ? `RAIL#${logicalRailIdMap.get(t.hostRailId) ?? t.hostRailId}|${t.directionLabel}`
+      : `DIR#${t.directionLabel}@${Math.round(t.y / Math.max(12 * localScale, localGapY(t.x, t.y) * 0.7))}`;
+    const list = tagsByCorridor.get(corrKey) || [];
+    list.push(t);
+    tagsByCorridor.set(corrKey, list);
   }
-  if (boundaryTags.length === 0 && stationRangeTags.length > 0) {
-    boundaryTags.push({ tag: stationRangeTags[0], adjName: leftAdjStation?.name || 'Adjacent Station (Left)' });
-    if (stationRangeTags.length > 1) {
-      boundaryTags.push({ tag: stationRangeTags[stationRangeTags.length - 1], adjName: rightAdjStation?.name || 'Adjacent Station (Right)' });
+  for (const corridorList of tagsByCorridor.values()) {
+    if (corridorList.length === 0) continue;
+    boundaryTags.push({ tag: corridorList[0], adjName: leftAdjStation?.name || 'Adjacent Station (Left)' });
+    if (corridorList.length > 1) {
+      boundaryTags.push({ tag: corridorList[corridorList.length - 1], adjName: rightAdjStation?.name || 'Adjacent Station (Right)' });
     }
   }
   const seenShunt = new Set<string>();
@@ -1496,10 +1595,11 @@ export function runStage4RoutingAndTables(
   for (let i = 0; i < primaryRoutes.length; i++) {
     const r = primaryRoutes[i];
     const oheLine = mainStation?.name ? `${mainStation.name} ${r.entry.line}` : r.entry.line;
-    if (!lineStartTagMap.has(oheLine) && r.entry.footTag) {
-      lineStartTagMap.set(oheLine, r.entry.footTag.label);
+    const oheKey = `${flowGroupKey(r.entry)}|${oheLine}`;
+    if (!lineStartTagMap.has(oheKey) && r.entry.footTag) {
+      lineStartTagMap.set(oheKey, r.entry.footTag.label);
     }
-    const startTag = lineStartTagMap.get(oheLine) || r.entry.footTag?.label || '';
+    const startTag = lineStartTagMap.get(oheKey) || r.entry.footTag?.label || '';
     const numericId = startTag.replace(/[^0-9]/g, '');
     tables.table5_tsr_route.push(
       makeTableRow(

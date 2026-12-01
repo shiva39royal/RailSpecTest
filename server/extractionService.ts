@@ -638,8 +638,25 @@ export async function runDynamicExtraction(
                   );
                 });
                 if (dupExisting) continue;
+                const shuntRc = isShuntCrop
+                  ? unlabeledCandidates.find((rc) => rc.id === tid)
+                  : undefined;
+                const nearOwnShuntCrop =
+                  !shuntRc ||
+                  (tok.x >= shuntRc.minX - Math.max(28, (shuntRc.maxX - shuntRc.minX) * 1.8) &&
+                    tok.x <= shuntRc.maxX + Math.max(28, (shuntRc.maxX - shuntRc.minX) * 1.8) &&
+                    tok.y >= shuntRc.minY - Math.max(22, (shuntRc.maxY - shuntRc.minY) * 1.8) &&
+                    tok.y <= shuntRc.maxY + Math.max(22, (shuntRc.maxY - shuntRc.minY) * 1.8));
+                const nearMainReview = unlabeledCandidates.some(
+                  (mc) =>
+                    !mc.isShunt &&
+                    tok.x >= mc.minX - 24 &&
+                    tok.x <= mc.maxX + 24 &&
+                    tok.y >= mc.minY - 20 &&
+                    tok.y <= mc.maxY + 20
+                );
                 const finalTokText =
-                  isShuntCrop && /^\d{1,3}[A-D]?$/i.test(rawText)
+                  isShuntCrop && nearOwnShuntCrop && !nearMainReview && /^[1-9]\d?$/i.test(rawText)
                     ? `SH${rawText.toUpperCase()}`
                     : rawText;
                 cadData.textAnnotations.push({

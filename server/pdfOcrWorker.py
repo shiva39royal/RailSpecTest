@@ -541,20 +541,37 @@ def process_pdf(pdf_path, page_num=1):
     toc_meta = extract_toc_metadata(doc) if is_toc else {}
     toc_tables = extract_toc_tables(doc) if is_toc else {}
 
+    # Check raw drawings at rotation=0 first so already-landscape ink strips inside tall portrait MediaBoxes
+    # (e.g. 834x173 drawing inside 842x4082 page) are NEVER falsely rotated 90 degrees.
+    raw_drawings_0 = page.get_drawings()
+    raw_ink_portrait = False
+    if raw_drawings_0:
+        r0_w = max(d['rect'].x1 for d in raw_drawings_0) - min(d['rect'].x0 for d in raw_drawings_0)
+        r0_h = max(d['rect'].y1 for d in raw_drawings_0) - min(d['rect'].y0 for d in raw_drawings_0)
+        raw_ink_portrait = r0_h > max(r0_w, 1.0) * 1.3
+    else:
+        raw_ink_portrait = page_h > page_w * 1.3
+
     # Normalize portrait railway strips (e.g. 1134x4414) BEFORE extracting native words & drawings
     # so native words, vector drawings, and tiled OCR all share the upright landscape coordinate frame.
     is_rot = False
+    best_rot = 0
     rot_page_rect = page_rect
-    if not is_toc and page_h > page_w * 1.3:
-        best_rot = 0
+    if not is_toc and raw_ink_portrait:
         best_score = -1
         for rot in (90, 270, 0):
             page.set_rotation(rot)
             r_rect = page.rect
             # Crop central 55% panoramic band (contains station banners, line labels, RFID/Signal text) at crisp resolution
             test_clip = pymupdf.Rect(r_rect.width * 0.2, 0.0, r_rect.width * 0.8, r_rect.height)
+            test_clip.normalize()
+            test_clip.intersect(r_rect)
+            if test_clip.is_empty or test_clip.width < 2.0 or test_clip.height < 2.0:
+                continue
             preview_scale = min(2.0, 2400.0 / max(test_clip.width, test_clip.height, 1.0))
             pix = page.get_pixmap(clip=test_clip, matrix=pymupdf.Matrix(preview_scale, preview_scale))
+            if pix.width < 8 or pix.height < 8 or len(pix.samples) == 0:
+                continue
             img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
             ocr_d = pytesseract.image_to_data(img, config='--psm 11', output_type=pytesseract.Output.DICT)
             score = 0
@@ -584,10 +601,29 @@ def process_pdf(pdf_path, page_num=1):
         page_h = page_rect.height
         is_rot = best_rot in (90, 270)
 
-    # Check for native vector drawings to find tight ink bounding box
-    drawings = page.get_drawings()
+    # Check for native vector drawings; PyMuPDF get_drawings() uses unrotated 0-deg coords even after set_rotation()
+    raw_drawings = raw_drawings_0 if best_rot == 0 else page.get_drawings()
+    if is_rot and raw_drawings:
+        rot_mat = page.rotation_matrix
+        drawings = []
+        for d in raw_drawings:
+            nd = dict(d)
+            nd['rect'] = d['rect'] * rot_mat
+            new_items = []
+            for it in (d.get('items') or []):
+                kind = it[0]
+                if kind in ('l', 'c'):
+                    new_items.append((kind, *[p * rot_mat if hasattr(p, 'x') and hasattr(p, 'y') else p for p in it[1:]]))
+                elif kind == 're' and hasattr(it[1], 'x0'):
+                    new_items.append((kind, it[1] * rot_mat))
+                else:
+                    new_items.append(it)
+            nd['items'] = new_items
+            drawings.append(nd)
+    else:
+        drawings = raw_drawings
     vector_path_count = len(drawings)
-    
+
     if drawings:
         ink_x0 = min(d['rect'].x0 for d in drawings)
         ink_y0 = min(d['rect'].y0 for d in drawings)
@@ -596,7 +632,7 @@ def process_pdf(pdf_path, page_num=1):
     else:
         ink_x0, ink_y0, ink_x1, ink_y1 = 0.0, 0.0, page_w, page_h
 
-    # Small padding around ink bounds
+    # Small padding around ink bounds, clamped and verified non-empty
     pad_x = max(5.0, (ink_x1 - ink_x0) * 0.01)
     pad_y = max(5.0, (ink_y1 - ink_y0) * 0.01)
     clip_rect = pymupdf.Rect(
@@ -605,6 +641,10 @@ def process_pdf(pdf_path, page_num=1):
         min(page_w, ink_x1 + pad_x),
         min(page_h, ink_y1 + pad_y)
     )
+    clip_rect.normalize()
+    clip_rect.intersect(page_rect)
+    if clip_rect.is_empty or clip_rect.width < 2.0 or clip_rect.height < 2.0:
+        clip_rect = pymupdf.Rect(0.0, 0.0, page_w, page_h)
 
     clip_w = clip_rect.width
     clip_h = clip_rect.height
@@ -681,10 +721,16 @@ def process_pdf(pdf_path, page_num=1):
                 t_x0, t_y0 = 0.0, 0.0
                 t_w, t_h = rot_page_rect.width, rot_page_rect.height
             else:
+                tile_rect.normalize()
+                tile_rect.intersect(page_rect)
+                if tile_rect.is_empty or tile_rect.width < 2.0 or tile_rect.height < 2.0:
+                    continue
                 pix = page.get_pixmap(clip=tile_rect, matrix=pymupdf.Matrix(tile_scale, tile_scale))
                 t_x0, t_y0 = tile_rect.x0, tile_rect.y0
                 t_w, t_h = max(1.0, tile_rect.width), max(1.0, tile_rect.height)
 
+            if pix.width < 8 or pix.height < 8 or len(pix.samples) == 0:
+                continue
             img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
             ocr_data = pytesseract.image_to_data(img, config=tess_cfg, output_type=pytesseract.Output.DICT)
             n_items = len(ocr_data['text'])
@@ -1031,6 +1077,206 @@ def process_pdf(pdf_path, page_num=1):
                     "blockSource": "DOTED_PDF_SIGNAL",
                 })
 
+    # Raster OpenCV vectorization for pure scanned PDFs (vector_path_count < 30), leaving vector CAD PDFs untouched.
+    if vector_path_count < 30 and not is_toc and page_w > 10 and page_h > 10:
+        try:
+            import cv2  # type: ignore[import-not-found]
+            import math
+            import numpy as np  # type: ignore[import-not-found]
+
+            r_scale = min(2.0, max(1.3, 3800.0 / max(page_w, 1.0)))
+            r_pix = page.get_pixmap(matrix=pymupdf.Matrix(r_scale, r_scale))
+            if r_pix.width >= 32 and r_pix.height >= 32 and len(r_pix.samples) > 0:
+                arr = np.frombuffer(r_pix.samples, dtype=np.uint8).reshape(r_pix.height, r_pix.width, r_pix.n)
+                gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY) if r_pix.n >= 3 else arr.copy()
+                h_px, w_px = gray.shape
+                bw = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 21, 10)
+
+                # 1. Horizontal track rails
+                hk_len = max(30, int(w_px * 0.014))
+                hk = cv2.getStructuringElement(cv2.MORPH_RECT, (hk_len, 1))
+                hmask = cv2.morphologyEx(bw, cv2.MORPH_OPEN, hk)
+                h_lines = cv2.HoughLinesP(hmask, 1, np.pi / 180.0, 65, minLineLength=max(40, int(w_px * 0.012)), maxLineGap=18)
+                if h_lines is not None:
+                    for seg in h_lines[:1500]:
+                        row = seg[0] if getattr(seg, 'ndim', 1) > 1 else seg
+                        x1p, y1p, x2p, y2p = int(row[0]), int(row[1]), int(row[2]), int(row[3])
+                        lid = f"rline_{len(lines) + 1}"
+                        sx0, sx1 = round(x1p / r_scale, 2), round(x2p / r_scale, 2)
+                        sy0_raw, sy1_raw = page_h - y1p / r_scale, page_h - y2p / r_scale
+                        if abs(sy1_raw - sy0_raw) <= 2.4:
+                            sy_mid = round((sy0_raw + sy1_raw) * 0.5, 2)
+                            sy0, sy1 = sy_mid, sy_mid
+                        else:
+                            sy0, sy1 = round(sy0_raw, 2), round(sy1_raw, 2)
+                        lines.append({"id": lid, "x1": sx0, "y1": sy0, "x2": sx1, "y2": sy1, "layer": "PDF_VECTOR", "color": "#0f172a"})
+                        entities.append({
+                            "id": lid, "type": "LINE", "layer": "PDF_VECTOR", "color": "#0f172a",
+                            "points": [{"x": sx0, "y": sy0}, {"x": sx1, "y": sy1}],
+                            "start": {"x": sx0, "y": sy0}, "end": {"x": sx1, "y": sy1},
+                        })
+
+                # 2. Vertical signal post stems and sloped turnout diagonals
+                no_h = cv2.subtract(bw, hmask)
+                vk = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(10, int(h_px * 0.006))))
+                vmask = cv2.morphologyEx(no_h, cv2.MORPH_OPEN, vk)
+                v_lines = cv2.HoughLinesP(vmask, 1, np.pi / 180.0, 14, minLineLength=max(10, int(4.0 * r_scale)), maxLineGap=4)
+                if v_lines is not None:
+                    for seg in v_lines[:800]:
+                        row = seg[0] if getattr(seg, 'ndim', 1) > 1 else seg
+                        x1p, y1p, x2p, y2p = int(row[0]), int(row[1]), int(row[2]), int(row[3])
+                        if abs(x2p - x1p) <= max(3, abs(y2p - y1p) * 0.12) and abs(y2p - y1p) <= int(h_px * 0.15):
+                            lid = f"rline_{len(lines) + 1}"
+                            sx_mid = round(((x1p + x2p) * 0.5) / r_scale, 2)
+                            sy0, sy1 = round(page_h - y1p / r_scale, 2), round(page_h - y2p / r_scale, 2)
+                            lines.append({"id": lid, "x1": sx_mid, "y1": sy0, "x2": sx_mid, "y2": sy1, "layer": "PDF_VECTOR", "color": "#0f172a"})
+                            entities.append({
+                                "id": lid, "type": "LINE", "layer": "PDF_VECTOR", "color": "#0f172a",
+                                "points": [{"x": sx_mid, "y": sy0}, {"x": sx_mid, "y": sy1}],
+                                "start": {"x": sx_mid, "y": sy0}, "end": {"x": sx_mid, "y": sy1},
+                            })
+
+                d_lines = cv2.HoughLinesP(no_h, 1, np.pi / 180.0, 36, minLineLength=max(16, int(6.0 * r_scale)), maxLineGap=5)
+                if d_lines is not None:
+                    for seg in d_lines[:800]:
+                        row = seg[0] if getattr(seg, 'ndim', 1) > 1 else seg
+                        x1p, y1p, x2p, y2p = int(row[0]), int(row[1]), int(row[2]), int(row[3])
+                        dx_p, dy_p = abs(x2p - x1p), abs(y2p - y1p)
+                        if dx_p >= 6 and dy_p >= 6 and 0.25 <= (dy_p / dx_p) <= 3.5:
+                            lid = f"rline_{len(lines) + 1}"
+                            sx0, sy0 = round(x1p / r_scale, 2), round(page_h - y1p / r_scale, 2)
+                            sx1, sy1 = round(x2p / r_scale, 2), round(page_h - y2p / r_scale, 2)
+                            lines.append({"id": lid, "x1": sx0, "y1": sy0, "x2": sx1, "y2": sy1, "layer": "PDF_VECTOR", "color": "#0f172a"})
+                            entities.append({
+                                "id": lid, "type": "LINE", "layer": "PDF_VECTOR", "color": "#0f172a",
+                                "points": [{"x": sx0, "y": sy0}, {"x": sx1, "y": sy1}],
+                                "start": {"x": sx0, "y": sy0}, "end": {"x": sx1, "y": sy1},
+                            })
+
+                # 3. Open signal lamp circles (hollow ring with interior white hole) + RFID triangles
+                contours, hier = cv2.findContours(bw, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+                if hier is not None and len(contours) > 0:
+                    h_arr = hier[0]
+                    min_rad = max(1.4, page_h * 0.0018)
+                    max_rad = max(16.0, page_h * 0.022)
+                    raster_circles = []
+                    for ci_idx, cnt in enumerate(contours):
+                        bx_c, by_c, bw_c, bh_c = cv2.boundingRect(cnt)
+                        if bw_c < 4 or bh_c < 4:
+                            continue
+                        area_c = cv2.contourArea(cnt)
+                        perim_c = cv2.arcLength(cnt, True)
+                        if perim_c <= 0 or area_c <= 0:
+                            continue
+
+                        child_idx = h_arr[ci_idx][2]
+                        r_pt = (bw_c + bh_c) / (4.0 * r_scale)
+                        aspect_c = bw_c / max(1.0, float(bh_c))
+                        circ_val = 4.0 * math.pi * area_c / (perim_c * perim_c)
+
+                        if (
+                            child_idx >= 0
+                            and 0.76 <= aspect_c <= 1.32
+                            and min_rad <= r_pt <= max_rad
+                            and circ_val >= 0.65
+                            and (cv2.contourArea(contours[child_idx]) / area_c) >= 0.18
+                        ):
+                            cx_pt = round((bx_c + bw_c * 0.5) / r_scale, 2)
+                            cy_pt = round(page_h - (by_c + bh_c * 0.5) / r_scale, 2)
+                            if not any(abs(ec["x"] - cx_pt) < r_pt * 0.7 and abs(ec["y"] - cy_pt) < r_pt * 0.7 for ec in circles):
+                                cid = f"rcircle_{len(circles) + 1}"
+                                c_obj = {
+                                    "id": cid, "x": cx_pt, "y": cy_pt, "r": round(r_pt, 2),
+                                    "layer": "PDF_VECTOR", "color": "#0f172a",
+                                }
+                                circles.append(c_obj)
+                                raster_circles.append(c_obj)
+                                entities.append({
+                                    "id": cid, "type": "CIRCLE", "layer": "PDF_VECTOR", "color": "#0f172a",
+                                    "center": {"x": cx_pt, "y": cy_pt}, "radius": round(r_pt, 2),
+                                })
+                            continue
+
+                        # Small closed triangular contours for RFID direction triangles
+                        span_pt = max(bw_c, bh_c) / r_scale
+                        if 14.0 <= area_c <= 1400.0 and 2.2 <= span_pt <= 26.0 and 0.45 <= aspect_c <= 2.0:
+                            approx = cv2.approxPolyDP(cnt, 0.055 * perim_c, True)
+                            if len(approx) == 3 and (area_c / max(1.0, 0.5 * bw_c * bh_c)) >= 0.48:
+                                pts = [
+                                    {"x": round(float(pt[0][0]) / r_scale, 2), "y": round(page_h - float(pt[0][1]) / r_scale, 2)}
+                                    for pt in approx
+                                ]
+                                pid = f"rtri_{len(entities) + 1}"
+                                entities.append({
+                                    "id": pid, "type": "LWPOLYLINE", "layer": "PDF_VECTOR", "color": "#0f172a",
+                                    "points": pts[:3],
+                                })
+
+                    # 4. Localized zoomed OCR around detected raster lamp clusters for small numeric signal IDs
+                    seen_ocr_pts = seen_ocr_pts if 'seen_ocr_pts' in locals() else []
+                    visited_rc = [False] * len(raster_circles)
+                    crop_clusters = []
+                    clust_tol = max(18.0, page_h * 0.022)
+                    for i_rc in range(len(raster_circles)):
+                        if visited_rc[i_rc]:
+                            continue
+                        visited_rc[i_rc] = True
+                        grp = [raster_circles[i_rc]]
+                        q_rc = [i_rc]
+                        while q_rc:
+                            cur_rc = raster_circles[q_rc.pop(0)]
+                            for j_rc in range(len(raster_circles)):
+                                if not visited_rc[j_rc] and math.hypot(raster_circles[j_rc]["x"] - cur_rc["x"], raster_circles[j_rc]["y"] - cur_rc["y"]) <= clust_tol:
+                                    visited_rc[j_rc] = True
+                                    q_rc.append(j_rc)
+                                    grp.append(raster_circles[j_rc])
+                        if len(grp) >= 2:
+                            crop_clusters.append(grp)
+
+                    for grp in crop_clusters[:45]:
+                        gx = sum(c["x"] for c in grp) / len(grp)
+                        gy = sum(c["y"] for c in grp) / len(grp)
+                        gy_top = page_h - gy
+                        pad_pt = max(28.0, max(c["r"] for c in grp) * 7.0)
+                        cx0 = max(0, int((gx - pad_pt) * r_scale))
+                        cy0 = max(0, int((gy_top - pad_pt * 0.85) * r_scale))
+                        cx1 = min(w_px, int((gx + pad_pt) * r_scale))
+                        cy1 = min(h_px, int((gy_top + pad_pt * 0.85) * r_scale))
+                        if cx1 - cx0 < 16 or cy1 - cy0 < 16:
+                            continue
+                        sub_gray = gray[cy0:cy1, cx0:cx1]
+                        up_scale = 3.0
+                        sub_up = cv2.resize(sub_gray, None, fx=up_scale, fy=up_scale, interpolation=cv2.INTER_CUBIC)
+                        _, sub_bin = cv2.threshold(sub_up, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                        sub_pil = Image.fromarray(sub_bin)
+                        sub_ocr = pytesseract.image_to_data(sub_pil, config='--psm 11', output_type=pytesseract.Output.DICT)
+                        for si, raw_sw in enumerate(sub_ocr['text']):
+                            s_conf = int(sub_ocr['conf'][si])
+                            if s_conf < 30:
+                                continue
+                            s_clean = clean_ocr_token(raw_sw.strip())
+                            if not s_clean:
+                                continue
+                            px_s = cx0 / r_scale + (sub_ocr['left'][si] + sub_ocr['width'][si] * 0.5) / (r_scale * up_scale)
+                            py_s = page_h - (cy0 / r_scale + (sub_ocr['top'][si] + sub_ocr['height'][si] * 0.5) / (r_scale * up_scale))
+                            ph_s = sub_ocr['height'][si] / (r_scale * up_scale)
+                            if any(st == s_clean and abs(sx - px_s) < 8.0 and abs(sy - py_s) < 8.0 for (sx, sy, st) in seen_ocr_pts):
+                                continue
+                            seen_ocr_pts.append((px_s, py_s, s_clean))
+                            tid = f"ocr_rcrop_{seq}"
+                            text_annotations.append({
+                                "id": tid, "text": s_clean, "x": round(px_s, 2), "y": round(py_s, 2),
+                                "height": max(1.0, round(ph_s, 2)), "layer": "OCR_TEXT", "confidence": s_conf,
+                            })
+                            entities.append({
+                                "id": tid, "type": "TEXT", "layer": "OCR_TEXT", "color": "#0f172a",
+                                "center": {"x": round(px_s, 2), "y": round(py_s, 2)},
+                                "text": s_clean, "height": max(1.0, round(ph_s, 2)),
+                            })
+                            seq += 1
+        except Exception as raster_ex:
+            sys.stderr.write(f"[pdfOcrWorker rasterVector warning] {raster_ex}\n")
+
     output_w = rot_page_rect.width if ('is_rot' in locals() and is_rot) else page_w
     output_h = rot_page_rect.height if ('is_rot' in locals() and is_rot) else page_h
 
@@ -1200,8 +1446,8 @@ def get_pdf_metadata(pdf_path, page_num=1):
                 texts.append(ocr_txt)
                 if is_hdr:
                     header_texts.append(ocr_txt)
-        except Exception:
-            pass
+        except Exception as raster_ex:
+            sys.stderr.write(f"[pdfOcrWorker rasterVector warning] {raster_ex}\n")
 
     full_text = "\n".join(texts)
     header_text = "\n".join(header_texts)

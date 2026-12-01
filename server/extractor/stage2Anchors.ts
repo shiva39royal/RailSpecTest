@@ -77,7 +77,7 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
   const triSizes = triangles.map((tr) => tr.size).sort((a, b) => a - b);
   const dominantTriSize = triSizes.length >= 4 ? triSizes[Math.floor(triSizes.length * 0.65)] : (triSizes[0] || 0);
   const rfidExplicitTexts = allTexts.filter(
-    (t) => !isInNonTrackZone(t.x, t.y) && !isProseNoteText(t.clean) && /^R[-\s]?\d+[A-Z0-9-]*$/i.test(t.clean)
+    (t) => !isInNonTrackZone(t.x, t.y) && !isProseNoteText(t.clean) && /^(?:R[-\s]?\d+[A-Z0-9-]*|IR-\d{2,4}[A-Z0-9-]*)$/i.test(t.clean)
   );
   const rfidExplicitGrid = new SpatialGrid(rfidExplicitTexts, Math.max(40, 60 * scaleFactor));
 
@@ -91,7 +91,8 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
     const maxTriDx = Math.max(24 * localScale, medianLampR * 18);
     const searchRadius = Math.max(maxTriDx, maxTriDy);
 
-    const m = t.clean.match(/^(R[-\s]?\d+[A-Z0-9-]*)$/i);
+    const cleanRfidToken = t.clean.replace(/^IR-(\d{2,4}[A-Z0-9-]*)$/i, 'R-$1');
+    const m = cleanRfidToken.match(/^(R[-\s]?\d+[A-Z0-9-]*)$/i);
     let rawTag = '';
     let preMatchedTri: (typeof triangles)[0] | null = null;
     if (m) {

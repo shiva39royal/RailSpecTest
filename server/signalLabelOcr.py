@@ -163,7 +163,7 @@ def ocr_image_tsv(img: Image.Image, psm: int = 7, whitelist: str = 'ABCDEFGHIJKL
             if not txt:
                 continue
             conf = float(cols[10])
-            if conf < 42:
+            if conf < 28:
                 continue
             out.append((txt, conf, (float(cols[6]) + float(cols[8]) * 0.5) / scale, (float(cols[7]) + float(cols[9]) * 0.5) / scale))
         return out
@@ -264,7 +264,7 @@ def extract_cc_word_hits(img: Image.Image, allow_points_tcs: bool = False, char_
             if bh < max(16, int(char_scale * 2.5)) or bw_w < max(6, int(char_scale * 1.0)):
                 continue
             if bw_w <= bh * 1.15:
-                if bh >= max(18, int(char_scale * 3.8)) and bw_w >= bh * 0.38:
+                if bh >= max(14, int(char_scale * 2.2)) and bw_w >= bh * 0.32:
                     single_words.append((gx0, gy0, gx1, gy1))
             else:
                 multi_words.append((gx0, gy0, gx1, gy1))
@@ -306,10 +306,10 @@ def extract_cc_word_hits(img: Image.Image, allow_points_tcs: bool = False, char_
                 if any(parse_ocr_tokens(r[0], False) for r in out):
                     break
 
-        # 2. Isolated single-digit signal numbers (e.g. '3', '4', '5', '7') beside signal circles (max 4 per crop)
+        # 2. Isolated single-digit signal numbers (e.g. '3', '4', '5', '7', '9') beside signal circles
         img_cx, img_cy = pil_l.width * 0.5, pil_l.height * 0.5
         single_words.sort(key=lambda b: math.hypot((b[0] + b[2]) * 0.5 - img_cx, (b[1] + b[3]) * 0.5 - img_cy))
-        for gx0, gy0, gx1, gy1 in single_words[:4]:
+        for gx0, gy0, gx1, gy1 in single_words[:8]:
             sub = pil_l.crop((max(0, gx0 - 2), max(0, gy0 - 2), min(pil_l.width, gx1 + 2), min(pil_l.height, gy1 + 2)))
             if sub.height < 28:
                 sc_u = 38.0 / max(1, sub.height)
@@ -319,6 +319,10 @@ def extract_cc_word_hits(img: Image.Image, allow_points_tcs: bool = False, char_
             raw_s = ocr_image_string_single(pad_s, psm=10, whitelist=wl)
             if raw_s and parse_ocr_tokens(raw_s, allow_points_tcs):
                 out.append((raw_s, 78.0, (gx0 + gx1) * 0.5, (gy0 + gy1) * 0.5))
+            elif not allow_points_tcs and (0.20 * pil_l.width <= (gx0 + gx1) * 0.5 <= 0.80 * pil_l.width):
+                dig_s = ocr_image_string_single(pad_s, psm=8, whitelist='0123456789')
+                if dig_s and re.match(r'^[1-9]\d?$', dig_s) and parse_ocr_tokens(dig_s, False):
+                    out.append((dig_s, 70.0, (gx0 + gx1) * 0.5, (gy0 + gy1) * 0.5))
 
         return out
     except Exception:
@@ -358,7 +362,7 @@ def extract_clean_corridor_hits(img: Image.Image, allow_points_tcs: bool = False
             pass
 
     has_main_sig_tok = any(
-        bool(re.match(r'^(?:S|GS|IB|ID|D)[-]?\d+|^[1-9]\d{3}(?:\([12]\))?$|^\d{1,3}\s*(?:ID|D)$', t, re.IGNORECASE))
+        bool(re.match(r'^(?:S|GS|IB|ID|D)[-]?\d+|^[1-9]\d{3}(?:\([12]\))?$|^\d{1,3}(?:\/\d{1,3})?\s*(?:ID|D)$', t, re.IGNORECASE))
         for rt in raw_hits
         for t in parse_ocr_tokens(rt[0], False)
     )
@@ -366,7 +370,7 @@ def extract_clean_corridor_hits(img: Image.Image, allow_points_tcs: bool = False
         if not raw_hits:
             raw_hits.extend(ocr_image_tsv(clean_pil, psm=11))
         has_main_after_11 = any(
-            bool(re.match(r'^(?:S|GS|IB|ID|D)[-]?\d+|^[1-9]\d{3}(?:\([12]\))?$|^\d{1,3}\s*(?:ID|D)$', t, re.IGNORECASE))
+            bool(re.match(r'^(?:S|GS|IB|ID|D)[-]?\d+|^[1-9]\d{3}(?:\([12]\))?$|^\d{1,3}(?:\/\d{1,3})?\s*(?:ID|D)$', t, re.IGNORECASE))
             for rt in raw_hits
             for t in parse_ocr_tokens(rt[0], False)
         )
@@ -376,7 +380,7 @@ def extract_clean_corridor_hits(img: Image.Image, allow_points_tcs: bool = False
             if not raw_hits:
                 raw_hits.extend(ocr_image_tsv(img, psm=7))
 
-    # Baseline token merge for split IDs ("SO"+"3"->"S03", "101"+"ID"->"101 ID", "5"+"A"->"5A")
+    # Baseline token merge for split IDs ("SO"+"3"->"S03", "101"+"ID"->"101 ID", "101/1"+"ID"->"101/1 ID", "5"+"A"->"5A")
     extra_merged = []
     if len(raw_hits) >= 2:
         by_x = sorted(raw_hits, key=lambda it: it[2])
@@ -397,8 +401,9 @@ def extract_clean_corridor_hits(img: Image.Image, allow_points_tcs: bool = False
                 elif re.match(r'^\d{1,3}$', up1) and up2 in ('ID', 'D', 'A', 'CO'):
                     sep = ' ' if up2 == 'ID' else ''
                     extra_merged.append((f'{up1}{sep}{up2}', min(c1, c2), (x1 + x2) * 0.5, (y1 + y2) * 0.5))
-                elif re.match(r'^\d{2,3}\/\d{2,3}$', up1) and up2 in ('ID', 'D'):
-                    extra_merged.append((f'{up1}{up2}', min(c1, c2), (x1 + x2) * 0.5, (y1 + y2) * 0.5))
+                elif re.match(r'^\d{1,3}\/\d{1,3}$', up1) and up2 in ('ID', 'D'):
+                    sep = ' ' if up2 == 'ID' else ''
+                    extra_merged.append((f'{up1}{sep}{up2}', min(c1, c2), (x1 + x2) * 0.5, (y1 + y2) * 0.5))
 
     toks = []
     for raw_txt, conf, px, py in (extra_merged + raw_hits):

@@ -20,7 +20,7 @@ export function extractComponentsFromCad(
   settings: ExtractionSettings
 ): DeterministicCadExtraction {
   const s1 = runStage1Structure(cad);
-  const s2 = runStage2Anchors(s1, cad.bounds.height);
-  const s3 = runStage3Signals(s1, s2, cad.bounds.width);
+  const s2 = runStage2Anchors(s1, s1.effectiveHeight || cad.bounds.height);
+  const s3 = runStage3Signals(s1, s2, s1.effectiveWidth || cad.bounds.width);
   return runStage4RoutingAndTables(cad, fileName, settings, s1, s2, s3);
 }

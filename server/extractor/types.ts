@@ -238,11 +238,15 @@ export function normalizeLineName(raw: string): string {
   if (/^(?:2\.?)?\s*UP\s*MAIN(?:\s*LINE)?$/.test(clean)) {
     return 'UP MAIN LINE';
   }
-  if (/^MMTS\s+(?:DOWN|DN)(?:\s+MAIN)?(?:\s+LINE)?$/.test(clean) || /^MMTS\s+LINE[-\s]*2$/.test(clean)) {
+  if (/^MMTS\s+(?:DOWN|DN)(?:\s+MAIN)?(?:\s+LINE)?$/.test(clean)) {
     return 'MMTS DOWN MAIN';
   }
-  if (/^MMTS\s+UP(?:\s+MAIN)?(?:\s+LINE)?$/.test(clean) || /^MMTS\s+LINE[-\s]*1$/.test(clean)) {
+  if (/^MMTS\s+UP(?:\s+MAIN)?(?:\s+LINE)?$/.test(clean)) {
     return 'MMTS UP MAIN';
+  }
+  const mmtsNum = clean.match(/^MMTS\s+LINE[-\s]*(\d+)$/);
+  if (mmtsNum) {
+    return `MMTS LINE-${mmtsNum[1]}`;
   }
   if (/^(?:COMMON|COMM)\s*LOOP(?:\s*LINE)?$/.test(clean) || /^LOOP\s*LINE$/.test(clean)) {
     return 'COMMON LOOP LINE';
