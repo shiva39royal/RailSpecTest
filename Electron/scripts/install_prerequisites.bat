@@ -53,8 +53,8 @@ echo [3/4] Installing / Verifying required Python signalling & OCR libraries...
 echo Running: %PYTHON_CMD% -m pip install --upgrade pip
 %PYTHON_CMD% -m pip install --upgrade pip --quiet
 
-echo Running: %PYTHON_CMD% -m pip install pymupdf pytesseract pillow ezdxf pypdf
-%PYTHON_CMD% -m pip install pymupdf pytesseract pillow ezdxf pypdf
+echo Running: %PYTHON_CMD% -m pip install pymupdf rapidocr_onnxruntime opencv-python scipy pytesseract pillow ezdxf pypdf
+%PYTHON_CMD% -m pip install pymupdf rapidocr_onnxruntime opencv-python scipy pytesseract pillow ezdxf pypdf
 
 if %errorlevel% neq 0 (
     echo [WARNING] Some pip packages reported warnings or errors.

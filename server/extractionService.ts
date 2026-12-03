@@ -36,7 +36,7 @@ import {
   extractComponentsFromCad,
   type DeterministicCadExtraction,
 } from './cadComponentExtractor';
-import { extractPdfPageAsCadDocument, getPdfPageMetadata } from './pdfProcessor';
+import { extractPdfPageAsCadDocument, getPdfPageMetadata, resolvePythonBinary } from './pdfProcessor';
 
 export interface ExtractionRequestPayload {
   drawing: UploadedDrawing;
@@ -180,7 +180,8 @@ function sanitizeExtractedTables(
       const strict = classifySignalByStrictRules(
         entryRaw,
         nextCells.line,
-        nextCells.signalType
+        nextCells.signalType,
+        nextCells.sectionType
       );
       nextCells.sectionType = strict.sectionType;
       nextMeta.sectionType = {
@@ -479,7 +480,7 @@ export async function runDynamicExtraction(
           fs.closeSync(fd);
         }
 
-        const pythonBin = process.env.PYTHON_PATH || 'python';
+        const pythonBin = resolvePythonBinary();
         await execFileAsync(pythonBin, [dwgOcrScript, tmpIn, tmpOut], { timeout: 240000 });
         if (fs.existsSync(tmpOut)) {
           const ocrData: {
@@ -617,7 +618,7 @@ export async function runDynamicExtraction(
               targets,
             })
           );
-          const pythonBin = process.env.PYTHON_PATH || 'python';
+          const pythonBin = resolvePythonBinary();
           await execFileAsync(pythonBin, [scriptPath, tmpIn, tmpOut], { timeout: 120000 });
           if (fs.existsSync(tmpOut)) {
             const ocrMap: Record<string, Array<{ text: string; x: number; y: number; confidence?: number }>> = JSON.parse(

@@ -147,7 +147,7 @@ async function getPdfPageDimensions(
   }
 }
 
-function resolvePythonBinary(): string {
+export function resolvePythonBinary(): string {
   const candidates = [
     process.env.PYTHON_PATH,
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python312', 'python.exe'),
@@ -321,7 +321,7 @@ export async function extractPdfPageAsCadDocument(
     const workerScript = resolveWorkerScript();
     const pythonBin = resolvePythonBinary();
     await execFileAsync(pythonBin, [workerScript, pdfPath, String(safePage), tempOut], {
-      timeout: 120000,
+      timeout: 240000,
       maxBuffer: 16 * 1024 * 1024,
     });
     if (fs.existsSync(tempOut)) {

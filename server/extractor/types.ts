@@ -78,7 +78,7 @@ export interface DetectedSignal {
   facing: 'RIGHT' | 'LEFT' | 'UNKNOWN';
   directionLabel: 'Nominal' | 'Reverse' | 'Unknown';
   line: string;
-  sectionType: 'Absolute Block' | 'Station Section';
+  sectionType: 'Absolute Block' | 'Station Section' | 'Automatic Section';
   signalType: string;
   footTag?: DetectedRfidTag;
   callingOnLabel?: string;
@@ -88,6 +88,9 @@ export interface DetectedSignal {
   isShunt: boolean;
   isCallingOn: boolean;
   isLss: boolean;
+  hasJunctionRouteIndicator?: boolean;
+  junctionRouteDirection?: 'RIGHT' | 'LEFT';
+  isAutomaticMarker?: boolean;
   stationTag?: string;
   confidence: number;
 }
@@ -138,6 +141,10 @@ export interface CircleAspect {
   aspect: 'Green' | 'Yellow' | 'Double Yellow' | 'Red';
   rawPattern: string;
   hasStrokes: boolean;
+  isBlanked?: boolean;
+  lampRole?: 'main' | 'miniature' | 'marker';
+  hasJunctionRouteIndicator?: boolean;
+  junctionRouteDirection?: 'RIGHT' | 'LEFT';
   blockSource?: string;
   layer: string;
 }

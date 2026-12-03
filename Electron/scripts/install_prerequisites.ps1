@@ -43,7 +43,7 @@ Write-Host "  [OK] Python detected: $pyVer" -ForegroundColor Green
 # 3. Pip Packages
 Write-Host "`n[3/4] Installing / Verifying required Python signalling & OCR libraries..." -ForegroundColor White
 & $pythonCmd -m pip install --upgrade pip --quiet
-& $pythonCmd -m pip install pymupdf pytesseract pillow ezdxf pypdf
+& $pythonCmd -m pip install pymupdf rapidocr_onnxruntime opencv-python scipy pytesseract pillow ezdxf pypdf
 
 # 4. Tesseract OCR
 Write-Host "`n[4/4] Checking Tesseract OCR binary..." -ForegroundColor White

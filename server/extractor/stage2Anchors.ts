@@ -144,13 +144,17 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
     const roleDx = Math.max(16 * localScale, medianLampR * 12);
     const roleDy = maxTriDy;
     for (const cand of textGrid.queryBox(t.x - roleDx, t.y - roleDy, t.x + roleDx, t.y + roleDy)) {
-      if (!/^[SNTGLAX]$/i.test(cand.clean)) continue;
+      let normRole = cand.clean.trim().toUpperCase();
+      if (normRole === 'SE' || normRole === '5') normRole = 'S';
+      else if (normRole === 'IN' || normRole === 'NL') normRole = 'N';
+      else if (normRole === 'TI') normRole = 'T';
+      if (!/^[SNTGLAX]$/i.test(normRole)) continue;
       const dx = Math.abs(cand.x - t.x);
       const dy = Math.abs(cand.y - t.y);
       if (dx > roleDx || dy > roleDy) continue;
       const dist = Math.hypot(dx, dy * 2.2);
       const isOcr = cand.layer === 'OCR_TEXT' || cand.layer === 'SIG_OCR';
-      const code = cand.clean.toUpperCase() as DetectedRfidTag['roleCode'];
+      const code = normRole as DetectedRfidTag['roleCode'];
       const effectiveScore = dist + (isOcr ? 6 * localScale : 0) - (code === 'S' ? 2 * localScale : 0);
       if (effectiveScore < bestRoleScore) {
         bestRoleScore = effectiveScore;

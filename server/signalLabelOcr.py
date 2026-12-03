@@ -52,6 +52,13 @@ VALID_TC_RE = re.compile(r'^(?:\d{1,3}(?:\/\d{1,3})?[A-C]{0,2}T|C\d{1,2}T|H\d{1,
 
 def normalize_ocr_token(clean: str, allow_points_tcs: bool = False) -> str:
     clean = (clean or '').strip().strip('-').upper()
+    if len(clean) >= 3 and clean.startswith('(') and clean.endswith(')') and '(' not in clean[1:-1]:
+        clean = clean[1:-1].strip()
+    elif len(clean) >= 5 and clean.startswith('(') and clean.endswith('))'):
+        clean = clean[1:-1].strip()
+    m_auto_unclosed = re.match(r'^(S?[1-9]\d{3})\(([12])$', clean)
+    if m_auto_unclosed:
+        clean = f'{m_auto_unclosed.group(1)}({m_auto_unclosed.group(2)})'
     if not clean:
         return ''
     # Fix leading '1D' -> 'ID' (Inner Distant, e.g. 1D01 -> ID01, 1D206 -> ID206)
@@ -85,12 +92,14 @@ def normalize_ocr_token(clean: str, allow_points_tcs: bool = False) -> str:
 
 def parse_ocr_tokens(raw_text: str, allow_points_tcs: bool = False):
     tokens = []
-    for raw_part in re.split(r'[\s,;:|]+', raw_text or ''):
-        part_up = raw_part.strip().strip('-').upper()
+    # Preserve space-separated Inner Distant / Distant suffixes like "101/1 ID" or "101 ID" before splitting on whitespace
+    pre_text = re.sub(r'(\b\d{1,3}(?:\/\d{1,3})?)\s+(ID|D)\b', r'\1__\2', raw_text or '', flags=re.IGNORECASE)
+    for raw_part in re.split(r'[\s,;:|]+', pre_text):
+        part_up = raw_part.strip().strip('-').upper().replace('__ID', ' ID').replace('__D', 'D')
         if not part_up:
             continue
-        # Preserve compound labels like 201/ID02 or 52/102D verbatim
-        if re.match(r'^(?:S|D|ID)?\d{1,4}\/(?:(?:ID|D|S|C)\d{1,4}[A-D]?|\d{1,4}(?:ID|D))$', part_up):
+        # Preserve compound labels like 201/ID02, 52/102D, or 101/1 ID verbatim
+        if re.match(r'^(?:S|D|ID)?\d{1,4}\/(?:(?:ID|D|S|C)\d{1,4}[A-D]?|\d{1,4}\s*(?:ID|D)|ID)$', part_up):
             tok_c = normalize_ocr_token(part_up, allow_points_tcs)
             if tok_c:
                 tokens.append(tok_c)
@@ -394,7 +403,9 @@ def extract_clean_corridor_hits(img: Image.Image, allow_points_tcs: bool = False
                 if abs(y2 - y1) > 18:
                     continue
                 up2 = t2.strip().upper()
-                if re.match(r'^S[O0Q]?$', up1) and re.match(r'^\d{1,3}$', up2):
+                if up1 == 'I' and re.match(r'^D\d{1,3}[A-Z]?$', up2):
+                    extra_merged.append((f'ID{up2[1:]}', min(c1, c2), (x1 + x2) * 0.5, (y1 + y2) * 0.5))
+                elif re.match(r'^S[O0Q]?$', up1) and re.match(r'^\d{1,3}$', up2):
                     d = up2.lstrip('0') or '0'
                     s_tok = f'S0{d}' if (up1 in ('SO', 'S0', 'SQ') and len(d) == 1) else f'S{up2}'
                     extra_merged.append((s_tok, min(c1, c2), (x1 + x2) * 0.5, (y1 + y2) * 0.5))
@@ -428,8 +439,24 @@ def run_pdf_ocr(pdf_path: str, page_num: int, targets: list, bounds_w: float = 0
                 rr = page.rect
                 sc = min(1.5, 1600.0 / max(rr.width, rr.height, 1.0))
                 p_img = page.get_pixmap(matrix=pymupdf.Matrix(sc, sc), alpha=False)
-                pil_p = Image.frombytes('RGB', [p_img.width, p_img.height], p_img.samples)
-                hits = ocr_image_tsv(pil_p, psm=11, whitelist='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-.')
+                # PaddleOCR primary for orientation scoring, Tesseract TSV fallback
+                hits = []
+                if _rapid_ocr is not None and np is not None:
+                    try:
+                        arr_p = np.frombuffer(p_img.samples, dtype=np.uint8).reshape(p_img.height, p_img.width, p_img.n)
+                        if p_img.n == 4:
+                            arr_p = cv2.cvtColor(arr_p, cv2.COLOR_RGBA2RGB)
+                        res_p, _ = _rapid_ocr(arr_p)
+                        for box, txt, score in (res_p or []):
+                            if txt and float(score) >= 0.40:
+                                xs_b = [float(p[0]) for p in box]
+                                ys_b = [float(p[1]) for p in box]
+                                hits.append((txt.strip(), float(score) * 100.0, sum(xs_b) / 4.0, sum(ys_b) / 4.0))
+                    except Exception:
+                        pass
+                if not hits:
+                    pil_p = Image.frombytes('RGB', [p_img.width, p_img.height], p_img.samples)
+                    hits = ocr_image_tsv(pil_p, psm=11, whitelist='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-.')
                 score = sum(1 for t, cf, _, _ in hits if cf >= 55 and re.match(r'^[A-Z]{3,}$', t.upper()))
                 if score > best_score:
                     best_score = score
@@ -489,17 +516,25 @@ def run_pdf_ocr(pdf_path: str, page_num: int, targets: list, bounds_w: float = 0
             mapped.append((tok, conf, wx, wy))
         return tid, mapped
 
-    with ThreadPoolExecutor(max_workers=6) as executor:
-        for tid, mapped in executor.map(process_pdf_job, jobs):
-            if not mapped:
-                continue
-            bucket = results.setdefault(tid, [])
-            for tok, conf, wx, wy in mapped:
-                existing = next((ft for ft in bucket if ft['text'] == tok and math.hypot(ft['x'] - wx, ft['y'] - wy) < 12.0), None)
-                if existing is None:
-                    bucket.append({'text': tok, 'x': wx, 'y': wy, 'confidence': round(conf, 1)})
-                elif conf > existing.get('confidence', 0):
-                    existing['confidence'] = round(conf, 1)
+    def consume_pdf_result(tid, mapped):
+        if not mapped:
+            return
+        bucket = results.setdefault(tid, [])
+        for tok, conf, wx, wy in mapped:
+            existing = next((ft for ft in bucket if ft['text'] == tok and math.hypot(ft['x'] - wx, ft['y'] - wy) < 12.0), None)
+            if existing is None:
+                bucket.append({'text': tok, 'x': wx, 'y': wy, 'confidence': round(conf, 1)})
+            elif conf > existing.get('confidence', 0):
+                existing['confidence'] = round(conf, 1)
+
+    if _rapid_ocr is not None:
+        for job in jobs:
+            tid, mapped = process_pdf_job(job)
+            consume_pdf_result(tid, mapped)
+    else:
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            for tid, mapped in executor.map(process_pdf_job, jobs):
+                consume_pdf_result(tid, mapped)
     return results
 
 
@@ -509,98 +544,107 @@ def run_dwg_ocr(targets: list):
         tid = t['id']
         cx = float(t['x'])
         cy = float(t['y'])
+        h_min_x = float(t.get('minX', cx - 2.0))
+        h_max_x = float(t.get('maxX', cx + 2.0))
+        h_min_y = float(t.get('minY', cy - 2.0))
+        h_max_y = float(t.get('maxY', cy + 2.0))
+        allow_pt_tc = bool(t.get('allowPointsTcs', False))
         polylines = t.get('polylines', [])
         if not polylines:
             continue
 
-        # Filter to text-sized character strokes (glyph outlines: w <= 2.5, h <= 2.5)
+        head_h = max(2.0, h_max_y - h_min_y)
+        bx0 = cx - max(18.0, head_h * 5.0)
+        bx1 = cx + max(18.0, head_h * 5.0)
+        by0 = cy - max(10.0, head_h * 2.8)
+        by1 = cy + max(10.0, head_h * 2.8)
+
+        # Keep glyph-sized strokes outside the signal head circle box & strip long rails/stems
         glyph_polys = []
         for poly in polylines:
             if len(poly) < 2:
                 continue
             xs = [float(p[0]) for p in poly]
             ys = [float(p[1]) for p in poly]
-            w = max(xs) - min(xs)
-            h = max(ys) - min(ys)
-            if w <= 2.5 and h <= 2.5:
-                glyph_polys.append((min(xs), max(xs), min(ys), max(ys), poly))
-
-        # Scan label bands just below and just above the signal head
-        for y0, y1 in [(cy - 8.0, cy - 0.8), (cy + 0.8, cy + 8.0)]:
-            band = [g for g in glyph_polys if g[2] >= y0 and g[3] <= y1]
-            if not band:
+            p_min_x, p_max_x = min(xs), max(xs)
+            p_min_y, p_max_y = min(ys), max(ys)
+            if p_max_x < bx0 or p_min_x > bx1 or p_max_y < by0 or p_min_y > by1:
                 continue
+            bw = p_max_x - p_min_x
+            bh = p_max_y - p_min_y
+            if bw > 5.0 or bh > 5.0:
+                continue
+            mx = (p_min_x + p_max_x) * 0.5
+            my = (p_min_y + p_max_y) * 0.5
+            if (h_min_x - 0.6 <= mx <= h_max_x + 0.6) and (h_min_y - 0.6 <= my <= h_max_y + 0.6):
+                continue
+            glyph_polys.append(poly)
 
-            # Split band into horizontal word groups whenever X gap > 1.1 units
-            band.sort(key=lambda g: g[0])
-            word_groups = []
-            cur_grp = [band[0]]
-            cur_max_x = band[0][1]
-            for g in band[1:]:
-                if g[0] - cur_max_x > 1.1:
-                    word_groups.append(cur_grp)
-                    cur_grp = [g]
-                    cur_max_x = g[1]
-                else:
-                    cur_grp.append(g)
-                    cur_max_x = max(cur_max_x, g[1])
-            word_groups.append(cur_grp)
+        if len(glyph_polys) < 2:
+            continue
 
-            for grp in word_groups:
-                g_min_x = min(g[0] for g in grp)
-                g_max_x = max(g[1] for g in grp)
-                g_min_y = min(g[2] for g in grp)
-                g_max_y = max(g[3] for g in grp)
-                span_x = g_max_x - g_min_x
-                span_y = g_max_y - g_min_y
-                if span_y < 0.7 or span_x > 14.0 or (len(grp) == 1 and len(grp[0][4]) <= 2):
-                    continue
-                jobs.append((tid, g_min_x, g_max_x, g_min_y, g_max_y, grp))
-
-    def process_job(job):
-        tid, g_min_x, g_max_x, g_min_y, g_max_y, grp = job
-        span_x = max(0.5, g_max_x - g_min_x)
-        span_y = max(0.5, g_max_y - g_min_y)
-        target_char_h = 48
-        pad_x = 24
-        pad_y = 18
-        scale_px = target_char_h / span_y
-        img_w = max(96, min(560, int(span_x * scale_px) + pad_x * 2))
-        img_h = target_char_h + pad_y * 2
-        draw_w = img_w - pad_x * 2
-        draw_h = img_h - pad_y * 2
+        sc = max(12.0, min(28.0, 36.0 / max(1.0, min(3.5, head_h * 0.55))))
+        img_w = max(128, int(math.ceil((bx1 - bx0) * sc)))
+        img_h = max(96, int(math.ceil((by1 - by0) * sc)))
         img = Image.new('L', (img_w, img_h), 255)
         draw = ImageDraw.Draw(img)
-        for _, _, _, _, poly in grp:
-            pts = [
-                (
-                    (float(p[0]) - g_min_x) / span_x * draw_w + pad_x,
-                    (g_max_y - float(p[1])) / span_y * draw_h + pad_y,
-                )
-                for p in poly
-            ]
+        for poly in glyph_polys:
+            pts = [((float(p[0]) - bx0) * sc, (by1 - float(p[1])) * sc) for p in poly]
             if len(pts) >= 2:
-                draw.line(pts, fill=0, width=3)
-        toks = ocr_word_image(img, psm=8)
-        for tok7 in ocr_word_image(img, psm=7):
-            if tok7 not in toks:
-                toks.append(tok7)
-        wx = round((g_min_x + g_max_x) / 2.0, 2)
-        wy = round((g_min_y + g_max_y) / 2.0, 2)
-        return tid, toks, wx, wy
+                draw.line(pts, fill=0, width=2)
+        jobs.append((tid, bx0, by1, sc, allow_pt_tc, img))
+
+    def process_job(job):
+        tid, bx0, by1, sc, allow_pt_tc, img = job
+        mapped = []
+        if _rapid_ocr is not None and np is not None:
+            try:
+                arr = np.array(img.convert('RGB'))
+                res, _ = _rapid_ocr(arr)
+                for box, raw_w, score_w in (res or []):
+                    if raw_w and float(score_w) >= 0.35:
+                        xs_b = [float(p[0]) for p in box]
+                        ys_b = [float(p[1]) for p in box]
+                        wx = round(bx0 + (sum(xs_b) / 4.0) / sc, 2)
+                        wy = round(by1 - (sum(ys_b) / 4.0) / sc, 2)
+                        for tok in parse_ocr_tokens(str(raw_w), allow_points_tcs=allow_pt_tc):
+                            mapped.append((tok, float(score_w) * 100.0, wx, wy))
+            except Exception:
+                pass
+        if not mapped:
+            for psm_c in (11, 6):
+                for raw, cf, tx, ty in ocr_image_tsv(img, psm=psm_c, whitelist='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/()-'):
+                    wx = round(bx0 + tx / sc, 2)
+                    wy = round(by1 - ty / sc, 2)
+                    for tok in parse_ocr_tokens(raw, allow_points_tcs=allow_pt_tc):
+                        mapped.append((tok, cf, wx, wy))
+                if mapped:
+                    break
+        return tid, mapped
 
     results = {}
     if not jobs:
         return results
 
-    with ThreadPoolExecutor(max_workers=6) as executor:
-        for tid, toks, wx, wy in executor.map(process_job, jobs):
-            if not toks:
+    if _rapid_ocr is not None:
+        # Sequential RapidOCR calls prevent CPU ONNXRuntime thread contention
+        for job in jobs:
+            tid, mapped = process_job(job)
+            if not mapped:
                 continue
             bucket = results.setdefault(tid, [])
-            for tok in toks:
-                if not any(ft['text'] == tok for ft in bucket):
-                    bucket.append({'text': tok, 'x': wx, 'y': wy})
+            for tok, cf, wx, wy in mapped:
+                if not any(ft['text'] == tok and math.hypot(ft['x'] - wx, ft['y'] - wy) < 12.0 for ft in bucket):
+                    bucket.append({'text': tok, 'x': wx, 'y': wy, 'confidence': round(cf, 1)})
+    else:
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            for tid, mapped in executor.map(process_job, jobs):
+                if not mapped:
+                    continue
+                bucket = results.setdefault(tid, [])
+                for tok, cf, wx, wy in mapped:
+                    if not any(ft['text'] == tok and math.hypot(ft['x'] - wx, ft['y'] - wy) < 12.0 for ft in bucket):
+                        bucket.append({'text': tok, 'x': wx, 'y': wy, 'confidence': round(cf, 1)})
     return results
 
 

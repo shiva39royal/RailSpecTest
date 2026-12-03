@@ -26,14 +26,92 @@ _tesseract_path = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 if os.path.exists(_tesseract_path):
     pytesseract.pytesseract.tesseract_cmd = _tesseract_path
 
+try:
+    import numpy as _np  # type: ignore[import-not-found]
+except Exception:
+    _np = None
+
+try:
+    from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
+    _rapid_ocr = RapidOCR()
+except Exception:
+    _rapid_ocr = None
+
+
+def ocr_image_string_primary(img, psm_fallback=None):
+    """Run PaddleOCR (RapidOCR) as primary engine; fall back to Tesseract if empty or unavailable."""
+    if _rapid_ocr is not None and _np is not None:
+        try:
+            arr = _np.array(img.convert("RGB"))
+            res, _ = _rapid_ocr(arr)
+            lines = [str(txt).strip() for _, txt, score in (res or []) if txt and float(score) >= 0.35]
+            if lines:
+                return "\n".join(lines)
+        except Exception:
+            pass
+    cfg = f"--psm {psm_fallback}" if psm_fallback else ""
+    return pytesseract.image_to_string(img, config=cfg)
+
+
+def ocr_image_data_primary(img, tess_cfg="--psm 11"):
+    """Run PaddleOCR (RapidOCR) as primary word/line detector; fall back to Tesseract only on miss."""
+    texts, lefts, tops, widths, heights, confs = [], [], [], [], [], []
+    if _rapid_ocr is not None and _np is not None:
+        try:
+            arr = _np.array(img.convert("RGB"))
+            res, _ = _rapid_ocr(arr)
+            for box, raw_txt, score in (res or []):
+                if not raw_txt or float(score) < 0.35:
+                    continue
+                xs_b = [float(p[0]) for p in box]
+                ys_b = [float(p[1]) for p in box]
+                bx0, bx1 = min(xs_b), max(xs_b)
+                by0, by1 = min(ys_b), max(ys_b)
+                bw = max(1.0, bx1 - bx0)
+                bh = max(1.0, by1 - by0)
+                parts = [p for p in str(raw_txt).strip().split() if p]
+                if not parts:
+                    continue
+                total_chars = max(1, sum(len(p) for p in parts))
+                cur_x = bx0
+                conf_pct = int(round(float(score) * 100.0))
+                for p in parts:
+                    pw = max(1.0, bw * (len(p) / total_chars))
+                    texts.append(p)
+                    lefts.append(int(round(cur_x)))
+                    tops.append(int(round(by0)))
+                    widths.append(int(round(pw)))
+                    heights.append(int(round(bh)))
+                    confs.append(conf_pct)
+                    cur_x += pw + max(1.0, bw * 0.04)
+        except Exception:
+            pass
+    if texts:
+        return {"text": texts, "left": lefts, "top": tops, "width": widths, "height": heights, "conf": confs}
+    return pytesseract.image_to_data(img, config=tess_cfg, output_type=pytesseract.Output.DICT)
+
 def clean_ocr_token(raw):
     if not raw:
         return ""
-    s = re.sub(r'^[\[\(\{\|\\/\"\'`_=~,;.-]+', '', raw)
-    s = re.sub(r'[\]\)\}\|\\/\"\'`_=~,;.-]+$', '', s)
+    s = raw.strip()
+    # Unwrap full outer enclosing parens (e.g. "(S1)" or "(60)" or "(2119(2))") without breaking trailing "(1)"/"(2)"
+    if len(s) >= 3 and s.startswith('(') and s.endswith(')') and '(' not in s[1:-1]:
+        s = s[1:-1].strip()
+    elif len(s) >= 5 and s.startswith('(') and s.endswith('))'):
+        s = s[1:-1].strip()
+    s = re.sub(r'^[\[\(\{\|\\/\"\'`_=~,;.-]+', '', s)
+    # Only strip trailing closing brackets/punctuation if NOT closing an open '(' in the token
+    while s and s[-1] in ']}\\|\\/"\'`_=~,;.-)':
+        if s[-1] == ')' and s.count('(') >= s.count(')') and '(' in s:
+            break
+        s = s[:-1]
     s = s.strip()
     if not s:
         return ""
+    # Auto-repair OCR-truncated trailing paren on 4-digit Auto signal IDs e.g. "2119(2" -> "2119(2)"
+    m_auto_unclosed = re.match(r'^(S?[1-9]\d{3})\(([12])$', s, re.IGNORECASE)
+    if m_auto_unclosed:
+        s = f"{m_auto_unclosed.group(1).upper()}({m_auto_unclosed.group(2)})"
     up = s.upper()
     if re.match(r'^\$[0-9OQ]{1,4}[A-Z]?$', up):
         up = 'S' + up[1:]
@@ -76,7 +154,7 @@ def is_toc_document(doc):
         if not t.strip():
             pix = doc[p].get_pixmap(dpi=120)
             img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            t = pytesseract.image_to_string(img).upper()
+            t = ocr_image_string_primary(img).upper()
         # Explicit TOC title headers
         if 'TABLE OF CONTROL' in t or 'TOC NO' in t or 'STATION CONFIGURATION DATA TESTING' in t:
             return True
@@ -92,7 +170,7 @@ def extract_toc_metadata(doc):
         if not t.strip():
             pix = doc[p].get_pixmap(dpi=150)
             img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            t = pytesseract.image_to_string(img)
+            t = ocr_image_string_primary(img)
         full_text += "\n" + t
 
     meta = {}
@@ -453,7 +531,7 @@ def extract_toc_tables(doc):
             page = doc[page_idx]
             pix = page.get_pixmap(dpi=200)
             img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            txt = pytesseract.image_to_string(img)
+            txt = ocr_image_string_primary(img)
             lines = [l.strip() for l in txt.split('\n') if l.strip()]
             for line in lines:
                 cleaned = re.sub(r'^[|\[\(\{"\'\-_]+', '', line).strip()
@@ -573,7 +651,7 @@ def process_pdf(pdf_path, page_num=1):
             if pix.width < 8 or pix.height < 8 or len(pix.samples) == 0:
                 continue
             img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            ocr_d = pytesseract.image_to_data(img, config='--psm 11', output_type=pytesseract.Output.DICT)
+            ocr_d = ocr_image_data_primary(img, tess_cfg='--psm 11')
             score = 0
             words_up = []
             for wi, wtxt in enumerate(ocr_d['text']):
@@ -732,7 +810,7 @@ def process_pdf(pdf_path, page_num=1):
             if pix.width < 8 or pix.height < 8 or len(pix.samples) == 0:
                 continue
             img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            ocr_data = pytesseract.image_to_data(img, config=tess_cfg, output_type=pytesseract.Output.DICT)
+            ocr_data = ocr_image_data_primary(img, tess_cfg=tess_cfg)
             n_items = len(ocr_data['text'])
             scale_x = pix.width / t_w
             scale_y = pix.height / t_h
@@ -807,13 +885,140 @@ def process_pdf(pdf_path, page_num=1):
     circles = []
     lines = []
     dash_frags = []
+
+    # Pre-detect solid black blanked lamp circles drawn as vertical stacks of dark horizontal 'fs'/'f' fill strips
+    # (e.g. blanked Green chambers on 59, 2119(2), 2107 in GT_BT.pdf) so their fill scanlines NEVER emit fake Green LINEs.
+    fill_strips = []
+    for d_idx, d in enumerate(drawings):
+        fill_col = d.get('fill')
+        draw_type = str(d.get('type') or '')
+        is_df = bool(
+            draw_type in ('f', 'fs')
+            and fill_col is not None
+            and (sum(fill_col[:3]) / max(1, len(fill_col[:3]))) < 0.45
+            and float(d.get('fill_opacity') or 1.0) > 0.4
+        )
+        if not is_df:
+            continue
+        r = d.get('rect')
+        if not r:
+            continue
+        rw, rh = r.width, r.height
+        if 1.0 <= rw <= 28.0 and 0.0 <= rh <= 2.4:
+            fill_strips.append((r.x0, page_h - r.y1, r.x1, page_h - r.y0, (r.x0 + r.x1) * 0.5, page_h - (r.y0 + r.y1) * 0.5, rw, rh, d_idx))
+
+    blanked_fill_boxes = []
+    if len(fill_strips) >= 6:
+        used_fs = [False] * len(fill_strips)
+        for fi in range(len(fill_strips)):
+            if used_fs[fi]:
+                continue
+            used_fs[fi] = True
+            q_fs = [fill_strips[fi]]
+            stack = [fill_strips[fi]]
+            while q_fs:
+                cur = q_fs.pop(0)
+                for fj in range(len(fill_strips)):
+                    if used_fs[fj]:
+                        continue
+                    nxt = fill_strips[fj]
+                    if abs(nxt[4] - cur[4]) <= 2.8:
+                        v_gap = max(0.0, cur[1] - nxt[3], nxt[1] - cur[3])
+                        if v_gap <= 1.25:
+                            used_fs[fj] = True
+                            q_fs.append(nxt)
+                            stack.append(nxt)
+            if len(stack) >= 6:
+                bx0 = min(s[0] for s in stack)
+                by0 = min(s[1] for s in stack)
+                bx1 = max(s[2] for s in stack)
+                by1 = max(s[3] for s in stack)
+                bw, bh = bx1 - bx0, by1 - by0
+                if 3.2 <= bw <= 28.0 and 3.2 <= bh <= 28.0 and 0.72 <= (bw / max(bh, 0.01)) <= 1.38:
+                    cx_b = (bx0 + bx1) * 0.5
+                    cy_b = (by0 + by1) * 0.5
+                    r_b = (bw + bh) * 0.25
+                    blanked_fill_boxes.append((bx0 - 0.6, by0 - 0.6, bx1 + 0.6, by1 + 0.6, cx_b, cy_b, r_b))
+                    cid = f"circle_{len(circles)+1}"
+                    circles.append({
+                        "id": cid, "x": round(cx_b, 2), "y": round(cy_b, 2), "r": round(r_b, 2),
+                        "layer": "PDF_VECTOR", "color": "#0f172a", "blockSource": "SOLID_FILL_LAMP",
+                    })
+                    entities.append({
+                        "id": cid, "type": "CIRCLE", "layer": "PDF_VECTOR", "color": "#0f172a",
+                        "center": {"x": round(cx_b, 2), "y": round(cy_b, 2)}, "radius": round(r_b, 2),
+                        "blockSource": "SOLID_FILL_LAMP",
+                    })
+
+    def in_blanked_fill_box(px0, py0, px1, py1):
+        mx, my = (px0 + px1) * 0.5, (py0 + py1) * 0.5
+        return any(bx0 <= mx <= bx1 and by0 <= my <= by1 for (bx0, by0, bx1, by1, _, _, _) in blanked_fill_boxes)
+
+    def expand_draw_items(raw_items):
+        expanded = []
+        for it in raw_items:
+            op = it[0]
+            if op in ('l', 'c'):
+                expanded.append(it)
+            elif op == 're' and len(it) >= 2:
+                rr = it[1]
+                rw = abs(rr.x1 - rr.x0)
+                rh = abs(rr.y1 - rr.y0)
+                if rw <= 0.25 and rh >= 0.25:
+                    mx = (rr.x0 + rr.x1) * 0.5
+                    expanded.append(('l', pymupdf.Point(mx, rr.y0), pymupdf.Point(mx, rr.y1)))
+                elif rh <= 0.25 and rw >= 0.25:
+                    my = (rr.y0 + rr.y1) * 0.5
+                    expanded.append(('l', pymupdf.Point(rr.x0, my), pymupdf.Point(rr.x1, my)))
+                elif rw > 0.25 and rh > 0.25:
+                    p00 = pymupdf.Point(rr.x0, rr.y0)
+                    p10 = pymupdf.Point(rr.x1, rr.y0)
+                    p11 = pymupdf.Point(rr.x1, rr.y1)
+                    p01 = pymupdf.Point(rr.x0, rr.y1)
+                    expanded.extend([('l', p00, p10), ('l', p10, p11), ('l', p11, p01), ('l', p01, p00)])
+            elif op == 'qu' and len(it) >= 2:
+                q = it[1]
+                pts_q = [q.ul, q.ur, q.lr, q.ll]
+                xs_q = [p.x for p in pts_q]
+                ys_q = [p.y for p in pts_q]
+                qw = max(xs_q) - min(xs_q)
+                qh = max(ys_q) - min(ys_q)
+                d_diag1 = ((pts_q[0].x - pts_q[2].x) ** 2 + (pts_q[0].y - pts_q[2].y) ** 2) ** 0.5
+                e01 = ((pts_q[0].x - pts_q[1].x) ** 2 + (pts_q[0].y - pts_q[1].y) ** 2) ** 0.5
+                e12 = ((pts_q[1].x - pts_q[2].x) ** 2 + (pts_q[1].y - pts_q[2].y) ** 2) ** 0.5
+                # Thin quad stroke (e.g. rotated micro-stroke in Chitgidda) -> single centerline
+                if min(e01, e12) <= 0.25 and max(e01, e12) >= 0.25:
+                    if e01 <= e12:
+                        m1 = pymupdf.Point((pts_q[0].x + pts_q[1].x) * 0.5, (pts_q[0].y + pts_q[1].y) * 0.5)
+                        m2 = pymupdf.Point((pts_q[3].x + pts_q[2].x) * 0.5, (pts_q[3].y + pts_q[2].y) * 0.5)
+                    else:
+                        m1 = pymupdf.Point((pts_q[1].x + pts_q[2].x) * 0.5, (pts_q[1].y + pts_q[2].y) * 0.5)
+                        m2 = pymupdf.Point((pts_q[0].x + pts_q[3].x) * 0.5, (pts_q[0].y + pts_q[3].y) * 0.5)
+                    expanded.append(('l', m1, m2))
+                elif qw >= 0.25 or qh >= 0.25 or d_diag1 >= 0.25:
+                    expanded.extend([
+                        ('l', pts_q[0], pts_q[1]),
+                        ('l', pts_q[1], pts_q[2]),
+                        ('l', pts_q[2], pts_q[3]),
+                        ('l', pts_q[3], pts_q[0]),
+                    ])
+        return expanded
+
     for d in drawings:
         r = d.get('rect')
-        items = d.get('items') or []
+        raw_items = d.get('items') or []
+        items = expand_draw_items(raw_items)
         color = '#0f172a'
         if d.get('color'):
             c = d['color']
             color = f"#{int(c[0]*255):02x}{int(c[1]*255):02x}{int(c[2]*255):02x}"
+        fill_col = d.get('fill')
+        draw_type = str(d.get('type') or '')
+        is_dark_fill = bool(
+            fill_col is not None
+            and (sum(fill_col[:3]) / max(1, len(fill_col[:3]))) < 0.45
+            and float(d.get('fill_opacity') or 1.0) > 0.4
+        )
         
         w = r.width
         h = r.height
@@ -925,24 +1130,94 @@ def process_pdf(pdf_path, page_num=1):
             and ((has_curves and curve_quads_hit >= 3) or (has_curves and not curve_items) or is_poly_circle)
         ):
             cid = f"circle_{len(circles)+1}"
-            circles.append({
+            blk_src = "SOLID_FILL_LAMP" if is_dark_fill else None
+            c_rec = {
                 "id": cid,
                 "x": round(cx, 2),
                 "y": round(cy, 2),
                 "r": round(rad, 2),
                 "layer": "PDF_VECTOR",
-                "color": color
-            })
-            entities.append({
+                "color": color,
+            }
+            e_rec = {
                 "id": cid,
                 "type": "CIRCLE",
                 "layer": "PDF_VECTOR",
                 "color": color,
                 "center": {"x": round(cx, 2), "y": round(cy, 2)},
-                "radius": round(rad, 2)
-            })
+                "radius": round(rad, 2),
+            }
+            if blk_src:
+                c_rec["blockSource"] = blk_src
+                e_rec["blockSource"] = blk_src
+            circles.append(c_rec)
+            entities.append(e_rec)
+            if draw_type == 'f' and is_dark_fill:
+                continue
         else:
-            if 0.4 <= max(w, h) <= 10.0 and min(w, h) <= 5.0 and len(items) >= 2:
+            # Split compound curve+line paths (e.g. lamp circle grouped with external JRI '<' / '/' or stem)
+            extracted_sub_circle = False
+            if curve_items and not is_quarter_dome:
+                c_pts = []
+                for it in curve_items:
+                    for pt in it[1:]:
+                        if hasattr(pt, 'x') and hasattr(pt, 'y'):
+                            c_pts.append((pt.x, page_h - pt.y))
+                if len(c_pts) >= 4:
+                    # Group curve endpoints into connected components in case multiple heads are in one path
+                    used_cp = [False] * len(curve_items)
+                    for ci_s in range(len(curve_items)):
+                        if used_cp[ci_s]:
+                            continue
+                        used_cp[ci_s] = True
+                        comp_c = [curve_items[ci_s]]
+                        q_c = [curve_items[ci_s]]
+                        while q_c:
+                            cur_it = q_c.pop(0)
+                            cur_pts = [(p.x, p.y) for p in cur_it[1:] if hasattr(p, 'x')]
+                            for cj_s in range(len(curve_items)):
+                                if used_cp[cj_s]:
+                                    continue
+                                nxt_pts = [(p.x, p.y) for p in curve_items[cj_s][1:] if hasattr(p, 'x')]
+                                if any(((ax - bx) ** 2 + (ay - by) ** 2) <= 0.36 for ax, ay in cur_pts for bx, by in nxt_pts):
+                                    used_cp[cj_s] = True
+                                    comp_c.append(curve_items[cj_s])
+                                    q_c.append(curve_items[cj_s])
+                        sub_pts = [(pt.x, page_h - pt.y) for it_c in comp_c for pt in it_c[1:] if hasattr(pt, 'x')]
+                        if len(sub_pts) < 4:
+                            continue
+                        sx0, sx1 = min(p[0] for p in sub_pts), max(p[0] for p in sub_pts)
+                        sy0, sy1 = min(p[1] for p in sub_pts), max(p[1] for p in sub_pts)
+                        sw, sh = sx1 - sx0, sy1 - sy0
+                        s_rad = (sw + sh) / 4.0
+                        s_ar = min(sw, sh) / max(sw, sh, 1e-4)
+                        scx, scy = (sx0 + sx1) * 0.5, (sy0 + sy1) * 0.5
+                        sq_hit = len({(1 if px > scx else -1, 1 if py > scy else -1) for px, py in sub_pts if abs(px - scx) > sw * 0.08 and abs(py - scy) > sh * 0.08})
+                        if 0.6 <= s_rad <= 40.0 and s_ar >= 0.78 and abs(sw - sh) < max(0.6, s_rad * 0.35) and sq_hit >= 3:
+                            cid = f"circle_{len(circles)+1}"
+                            c_rec = {"id": cid, "x": round(scx, 2), "y": round(scy, 2), "r": round(s_rad, 2), "layer": "PDF_VECTOR", "color": color}
+                            e_rec = {"id": cid, "type": "CIRCLE", "layer": "PDF_VECTOR", "color": color, "center": {"x": round(scx, 2), "y": round(scy, 2)}, "radius": round(s_rad, 2)}
+                            if is_dark_fill:
+                                c_rec["blockSource"] = "SOLID_FILL_LAMP"
+                                e_rec["blockSource"] = "SOLID_FILL_LAMP"
+                            circles.append(c_rec)
+                            entities.append(e_rec)
+                            extracted_sub_circle = True
+            if draw_type == 'f' and is_dark_fill and extracted_sub_circle:
+                continue
+            # Do not emit solid-fill polygon scanlines as LINE aspect strokes unless ultra-thin micro-stroke
+            if draw_type == 'f' and is_dark_fill and min(w, h) > 0.45:
+                if not has_curves and 2 <= len(line_items) <= 6 and 1.5 <= max(w, h) <= 28.0 and 1.2 <= min(w, h) <= 28.0:
+                    tri_pts = []
+                    for it in line_items:
+                        for raw_pt in (it[1], it[2]):
+                            px, py = round(raw_pt.x, 2), round(page_h - raw_pt.y, 2)
+                            if not any(abs(u["x"] - px) < 0.15 and abs(u["y"] - py) < 0.15 for u in tri_pts):
+                                tri_pts.append({"x": px, "y": py})
+                    if len(tri_pts) == 3:
+                        entities.append({"id": f"poly_{len(entities)+1}", "type": "LWPOLYLINE", "layer": "PDF_VECTOR", "color": color, "points": tri_pts})
+                continue
+            if 0.35 <= max(w, h) <= 10.0 and min(w, h) <= 5.0 and len(items) >= 1:
                 dash_frags.append((r.x0, page_h - r.y1, r.x1, page_h - r.y0, cx, cy, color))
             if not has_curves and 2 <= len(line_items) <= 6 and 1.5 <= max(w, h) <= 28.0 and 1.2 <= min(w, h) <= 28.0:
                 tri_pts = []
@@ -962,32 +1237,37 @@ def process_pdf(pdf_path, page_num=1):
                         "points": tri_pts
                     })
 
-        # Always extract individual line segments (including short/diagonal signal aspect strokes)
-        for it in line_items:
-            p1, p2 = it[1], it[2]
-            seg_len = ((p2.x - p1.x) ** 2 + (p2.y - p1.y) ** 2) ** 0.5
-            if seg_len >= 0.25:
-                x1, y1 = round(p1.x, 2), round(page_h - p1.y, 2)
-                x2, y2 = round(p2.x, 2), round(page_h - p2.y, 2)
-                lid = f"line_{len(lines)+1}"
-                lines.append({
-                    "id": lid,
-                    "x1": x1,
-                    "y1": y1,
-                    "x2": x2,
-                    "y2": y2,
-                    "layer": "PDF_VECTOR",
-                    "color": color
-                })
-                entities.append({
-                    "id": lid,
-                    "type": "LINE",
-                    "layer": "PDF_VECTOR",
-                    "color": color,
-                    "points": [{"x": x1, "y": y1}, {"x": x2, "y": y2}],
-                    "start": {"x": x1, "y": y1},
-                    "end": {"x": x2, "y": y2}
-                })
+        # Always extract individual line segments (never emit solid-fill scanline hatch polygons inside blanked lamps)
+        inside_blanked_lamp = in_blanked_fill_box(r.x0, page_h - r.y1, r.x1, page_h - r.y0)
+        skip_fill_lines = (draw_type in ('f', 'fs') and is_dark_fill and (len(line_items) >= 3 or inside_blanked_lamp)) or (
+            inside_blanked_lamp and h <= 1.2 and len(line_items) <= 4 and not is_poly_circle
+        )
+        if not skip_fill_lines:
+            for it in line_items:
+                p1, p2 = it[1], it[2]
+                seg_len = ((p2.x - p1.x) ** 2 + (p2.y - p1.y) ** 2) ** 0.5
+                if seg_len >= 0.25:
+                    x1, y1 = round(p1.x, 2), round(page_h - p1.y, 2)
+                    x2, y2 = round(p2.x, 2), round(page_h - p2.y, 2)
+                    lid = f"line_{len(lines)+1}"
+                    lines.append({
+                        "id": lid,
+                        "x1": x1,
+                        "y1": y1,
+                        "x2": x2,
+                        "y2": y2,
+                        "layer": "PDF_VECTOR",
+                        "color": color
+                    })
+                    entities.append({
+                        "id": lid,
+                        "type": "LINE",
+                        "layer": "PDF_VECTOR",
+                        "color": color,
+                        "points": [{"x": x1, "y": y1}, {"x": x2, "y": y2}],
+                        "start": {"x": x1, "y": y1},
+                        "end": {"x": x2, "y": y2}
+                    })
 
     # Reconstruct dashed/dotted circles (adjacent-station signals) dynamically using cKDTree
     if dash_frags:
@@ -1031,6 +1311,22 @@ def process_pdf(pdf_path, page_num=1):
                         comp.append(nxt)
             if len(comp) < 4:
                 continue
+            # Trim 1-2 protruding stem/route-arm tail fragments so dashed heads (e.g. D12) fit true lamp diameter
+            if len(comp) >= 6:
+                ys_c = sorted(f[5] for f in comp)
+                xs_c = sorted(f[4] for f in comp)
+                med_cy = ys_c[len(ys_c) // 2]
+                med_cx = xs_c[len(xs_c) // 2]
+                y_span_core = ys_c[int(len(ys_c) * 0.85)] - ys_c[int(len(ys_c) * 0.15)]
+                x_span_core = xs_c[int(len(xs_c) * 0.85)] - xs_c[int(len(xs_c) * 0.15)]
+                if y_span_core >= 2.0 and (ys_c[-1] - ys_c[0]) > max(y_span_core * 1.55, med_rad * 3.0):
+                    comp_trim = [f for f in comp if abs(f[5] - med_cy) <= max(y_span_core * 0.72, med_rad * 1.45)]
+                    if len(comp_trim) >= 4:
+                        comp = comp_trim
+                if x_span_core >= 2.0 and (xs_c[-1] - xs_c[0]) > max(x_span_core * 1.55, med_rad * 3.0) and y_span_core <= med_rad * 2.6:
+                    comp_trim = [f for f in comp if abs(f[4] - med_cx) <= max(x_span_core * 0.72, med_rad * 1.45)]
+                    if len(comp_trim) >= 4:
+                        comp = comp_trim
             bx0 = min(f[0] for f in comp)
             by0 = min(f[1] for f in comp)
             bx1 = max(f[2] for f in comp)
@@ -1136,7 +1432,7 @@ def process_pdf(pdf_path, page_num=1):
                                 "start": {"x": sx_mid, "y": sy0}, "end": {"x": sx_mid, "y": sy1},
                             })
 
-                d_lines = cv2.HoughLinesP(no_h, 1, np.pi / 180.0, 36, minLineLength=max(16, int(6.0 * r_scale)), maxLineGap=5)
+                d_lines = cv2.HoughLinesP(no_h, 1, np.pi / 180.0, 14, minLineLength=max(6, int(2.6 * r_scale)), maxLineGap=3)
                 if d_lines is not None:
                     for seg in d_lines[:800]:
                         row = seg[0] if getattr(seg, 'ndim', 1) > 1 else seg
@@ -1174,13 +1470,31 @@ def process_pdf(pdf_path, page_num=1):
                         aspect_c = bw_c / max(1.0, float(bh_c))
                         circ_val = 4.0 * math.pi * area_c / (perim_c * perim_c)
 
-                        if (
+                        # Sum ALL direct child hole areas (internal |, /, // strokes split the interior hole into 2-3 sub-holes)
+                        hole_area = 0.0
+                        c_walk = child_idx
+                        while c_walk >= 0:
+                            hole_area += cv2.contourArea(contours[c_walk])
+                            c_walk = h_arr[c_walk][0]
+
+                        hull_area = cv2.contourArea(cv2.convexHull(cnt))
+                        solidity = area_c / max(1.0, hull_area)
+                        is_hollow_lamp = (
                             child_idx >= 0
-                            and 0.76 <= aspect_c <= 1.32
+                            and 0.74 <= aspect_c <= 1.35
                             and min_rad <= r_pt <= max_rad
-                            and circ_val >= 0.65
-                            and (cv2.contourArea(contours[child_idx]) / area_c) >= 0.18
-                        ):
+                            and circ_val >= 0.62
+                            and (hole_area / area_c) >= 0.15
+                        )
+                        is_solid_blanked_lamp = (
+                            child_idx < 0
+                            and 0.78 <= aspect_c <= 1.28
+                            and min_rad <= r_pt <= max_rad
+                            and circ_val >= 0.76
+                            and solidity >= 0.84
+                        )
+
+                        if is_hollow_lamp or is_solid_blanked_lamp:
                             cx_pt = round((bx_c + bw_c * 0.5) / r_scale, 2)
                             cy_pt = round(page_h - (by_c + bh_c * 0.5) / r_scale, 2)
                             if not any(abs(ec["x"] - cx_pt) < r_pt * 0.7 and abs(ec["y"] - cy_pt) < r_pt * 0.7 for ec in circles):
@@ -1189,12 +1503,16 @@ def process_pdf(pdf_path, page_num=1):
                                     "id": cid, "x": cx_pt, "y": cy_pt, "r": round(r_pt, 2),
                                     "layer": "PDF_VECTOR", "color": "#0f172a",
                                 }
-                                circles.append(c_obj)
-                                raster_circles.append(c_obj)
-                                entities.append({
+                                e_obj = {
                                     "id": cid, "type": "CIRCLE", "layer": "PDF_VECTOR", "color": "#0f172a",
                                     "center": {"x": cx_pt, "y": cy_pt}, "radius": round(r_pt, 2),
-                                })
+                                }
+                                if is_solid_blanked_lamp:
+                                    c_obj["blockSource"] = "SOLID_FILL_LAMP"
+                                    e_obj["blockSource"] = "SOLID_FILL_LAMP"
+                                circles.append(c_obj)
+                                raster_circles.append(c_obj)
+                                entities.append(e_obj)
                             continue
 
                         # Small closed triangular contours for RFID direction triangles
@@ -1249,7 +1567,7 @@ def process_pdf(pdf_path, page_num=1):
                         sub_up = cv2.resize(sub_gray, None, fx=up_scale, fy=up_scale, interpolation=cv2.INTER_CUBIC)
                         _, sub_bin = cv2.threshold(sub_up, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
                         sub_pil = Image.fromarray(sub_bin)
-                        sub_ocr = pytesseract.image_to_data(sub_pil, config='--psm 11', output_type=pytesseract.Output.DICT)
+                        sub_ocr = ocr_image_data_primary(sub_pil, tess_cfg='--psm 11')
                         for si, raw_sw in enumerate(sub_ocr['text']):
                             s_conf = int(sub_ocr['conf'][si])
                             if s_conf < 30:
@@ -1279,6 +1597,25 @@ def process_pdf(pdf_path, page_num=1):
 
     output_w = rot_page_rect.width if ('is_rot' in locals() and is_rot) else page_w
     output_h = rot_page_rect.height if ('is_rot' in locals() and is_rot) else page_h
+
+    # Tighten CAD bounds to actual ink/text extent when MediaBox has large blank margins (e.g. Chitgidda)
+    ink_xs, ink_ys = [], []
+    for c_it in circles:
+        ink_xs.extend([c_it["x"] - c_it["r"], c_it["x"] + c_it["r"]])
+        ink_ys.extend([c_it["y"] - c_it["r"], c_it["y"] + c_it["r"]])
+    for l_it in lines:
+        ink_xs.extend([l_it["x1"], l_it["x2"]])
+        ink_ys.extend([l_it["y1"], l_it["y2"]])
+    for t_it in text_annotations:
+        ink_xs.append(t_it["x"])
+        ink_ys.append(t_it["y"])
+    if ink_xs and ink_ys:
+        ink_min_x, ink_max_x = max(0.0, min(ink_xs) - 2.0), min(output_w, max(ink_xs) + 2.0)
+        ink_min_y, ink_max_y = max(0.0, min(ink_ys) - 2.0), min(output_h, max(ink_ys) + 2.0)
+        if (ink_max_x - ink_min_x) < 20.0 or (ink_max_y - ink_min_y) < 20.0:
+            ink_min_x, ink_min_y, ink_max_x, ink_max_y = 0.0, 0.0, output_w, output_h
+    else:
+        ink_min_x, ink_min_y, ink_max_x, ink_max_y = 0.0, 0.0, output_w, output_h
 
     result = {
         "textCount": len(text_annotations),
@@ -1313,12 +1650,12 @@ def process_pdf(pdf_path, page_num=1):
             "textAnnotations": text_annotations,
             "circles": circles,
             "bounds": {
-                "minX": 0.0,
-                "minY": 0.0,
-                "maxX": output_w,
-                "maxY": output_h,
-                "width": output_w,
-                "height": output_h
+                "minX": round(ink_min_x, 2),
+                "minY": round(ink_min_y, 2),
+                "maxX": round(ink_max_x, 2),
+                "maxY": round(ink_max_y, 2),
+                "width": round(ink_max_x - ink_min_x, 2),
+                "height": round(ink_max_y - ink_min_y, 2)
             },
             "blockNames": [],
             "totalEntityCount": len(entities),
@@ -1441,7 +1778,7 @@ def get_pdf_metadata(pdf_path, page_num=1):
         try:
             pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip)
             img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            ocr_txt = pytesseract.image_to_string(img)
+            ocr_txt = ocr_image_string_primary(img)
             if ocr_txt.strip():
                 texts.append(ocr_txt)
                 if is_hdr:

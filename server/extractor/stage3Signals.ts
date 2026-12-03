@@ -28,7 +28,7 @@ export function classifySignalType(
   line: string
 ): {
   signalType: string;
-  sectionType: 'Absolute Block' | 'Station Section';
+  sectionType: 'Absolute Block' | 'Station Section' | 'Automatic Section';
   isShunt: boolean;
   isCallingOn: boolean;
   isLss: boolean;
@@ -365,6 +365,7 @@ export function runStage3Signals(
       if (overlapsNativeNonSig) return null;
     }
     if (/^\d{5,}$/.test(clean) || /^\d+\.\d+$/.test(clean)) return null;
+    if (/AC$/i.test(clean)) return null;
     if (!fromGeometricCluster && /^\d{4}$/.test(clean)) return null;
     if (/^(?:R-?\d+[A-Z0-9-]*|P-?\d+[A-Z]?|DP-?\d+[A-Z]?|\d+(?:[-\/]\d+)?[A-Z]{0,2}T|C\d+T|\d+AC)$/i.test(clean)) {
       return null;
@@ -466,10 +467,18 @@ export function runStage3Signals(
       return [{ normalizedLabel: norm, isCallingOn: isCo }];
     }
 
-    // 3. Automatic Block 4-digit signals (2097, 2107, 2110(2), 2120(1)) backed by a signal cluster
-    const auto4Match = clean.match(/^([1-9]\d{3}(?:\([12]\))?)$/);
-    if (auto4Match && fromGeometricCluster) {
-      return [{ normalizedLabel: `S${auto4Match[1].toUpperCase()}`, isCallingOn: false }];
+    // 3. Automatic Block 4-digit signals (2097, 2107, 2110(2), 2120(1)) including OCR-unclosed "2119(2" or wrapped "(2119(2))"
+    const cleanUnwrapped =
+      /^\([^()]+\)$/.test(clean) ? clean.slice(1, -1).trim() : /^\(.+\)\)$/.test(clean) ? clean.slice(1, -1).trim() : clean;
+    const auto4Match = cleanUnwrapped.match(/^([1-9]\d{3})(?:\(([12])\)?)?$/);
+    if (auto4Match && (fromGeometricCluster || auto4Match[2])) {
+      const autoNorm = auto4Match[2] ? `${auto4Match[1]}(${auto4Match[2]})` : auto4Match[1];
+      const nearStationIdLabel = textGrid
+        .queryRadius(x, y, 45 * localScale)
+        .some((other) => /\bSTATION\b|\bSTN\b|\bID\b/i.test(other.clean));
+      if (!nearStationIdLabel || Boolean(auto4Match[2])) {
+        return [{ normalizedLabel: `S${autoNorm.toUpperCase()}`, isCallingOn: false }];
+      }
     }
 
     // 4. Standalone numeric signal number (1-499, never >499 without 'S' prefix like decimal ".570")
@@ -793,11 +802,13 @@ export function runStage3Signals(
   const sortedSignalClusters = [...signalClusters].sort((a, b) => b.length - a.length || a[0].x - b[0].x);
 
   const labelSpecificityScore = (clean: string): number => {
-    if (/\//.test(clean)) return 18;
-    if (/^(?:ID|D|GS|IB|SH)/i.test(clean)) return 14;
-    if (/^S\d/i.test(clean)) return 12;
-    if (/^\d{4}(?:\([12]\))?$/i.test(clean)) return 11;
-    if (/^\d+\s*(?:ID|D|A|CO)$/i.test(clean)) return 10;
+    const c = clean.trim();
+    if (/^(?:S?[1-9]\d{3}\([12]\)?)$/i.test(c)) return 40;
+    if (/^(?:S?[1-9]\d{3})$/i.test(c)) return 26;
+    if (/\//.test(c)) return 22;
+    if (/^(?:ID|D|GS|IB|SH)/i.test(c)) return 16;
+    if (/^S\d/i.test(c)) return 14;
+    if (/^\d+\s*(?:ID|D|A|CO)$/i.test(c)) return 10;
     return 0;
   };
 
@@ -815,8 +826,11 @@ export function runStage3Signals(
     if (isInNonTrackZone(cx, cy)) continue;
     if (
       grp.length === 1 &&
-      grp[0].blockSource === 'LINE_OCTAGON' &&
-      rfidGrid.queryRadius(cx, cy, Math.max(12 * localScale, avgR * 4.5)).length > 0
+      ((grp[0].blockSource === 'LINE_OCTAGON' &&
+        rfidGrid.queryRadius(cx, cy, Math.max(12 * localScale, avgR * 4.5)).length > 0) ||
+        textGrid
+          .queryRadius(cx, cy, Math.max(20 * localScale, avgR * 4.5))
+          .some((t) => /^\d{2,4}(?:\([12]\))?AC$/i.test(t.clean.trim())))
     ) {
       continue;
     }
@@ -895,14 +909,30 @@ export function runStage3Signals(
       if (specs.length === 1 && specs[0].isCallingOn && !callingOnMatch) {
         callingOnMatch = { token: t, norm: specs[0].normalizedLabel };
       } else if (!primaryMatch) {
+        // Recover OCR-split 'I' + 'D01' -> 'ID01' when adjacent on the same text baseline
+        let effectiveSpecs = specs;
+        if (specs.length === 1 && /^D\d{1,3}[A-Z]?$/i.test(specs[0].normalizedLabel)) {
+          const adjI = nearby.find(
+            (nt) =>
+              nt.id !== t.id &&
+              !usedSignalTexts.has(nt.id) &&
+              /^[I1]$/i.test(nt.clean.trim()) &&
+              Math.abs(nt.y - t.y) <= Math.max(4 * localScale, 3.0) &&
+              t.x - nt.x > 0 &&
+              t.x - nt.x <= Math.max(14 * localScale, 12.0)
+          );
+          if (adjI) {
+            effectiveSpecs = [{ normalizedLabel: `ID${specs[0].normalizedLabel.slice(1)}`, isCallingOn: false }];
+          }
+        }
         const notDottedBlock = !/doted/i.test(blockSource || '');
         const distantFromHead = Math.hypot(t.x - cx, t.y - cy) > Math.max(25 * localScale, medianLampR * 8);
         const allAlreadyClaimed =
           notDottedBlock &&
           distantFromHead &&
-          specs.every((sp) => claimedMainLabels.has(sp.normalizedLabel.toUpperCase()));
+          effectiveSpecs.every((sp) => claimedMainLabels.has(sp.normalizedLabel.toUpperCase()));
         if (!allAlreadyClaimed) {
-          primaryMatch = { token: t, specs };
+          primaryMatch = { token: t, specs: effectiveSpecs };
         }
       }
     }
@@ -969,11 +999,21 @@ export function runStage3Signals(
     if (grp.length === 1 && /^SH[-]?\d+/i.test(firstSpec.normalizedLabel)) continue;
 
     const isDotted = isDottedHead;
-    const yellowCount = grp.filter((g) => g.aspect === 'Yellow').length;
+    const maxGrpR = Math.max(...grp.map((g) => g.r), medianLampR);
+    const largeNonBlanked = grp.filter((g) => !g.isBlanked && g.r >= maxGrpR * 0.74);
+    const activeLamps = largeNonBlanked.length > 0 ? largeNonBlanked : grp.filter((g) => !g.isBlanked);
+    const strokedActiveLamps = activeLamps.filter((g) => g.hasStrokes);
+    const aspectSourceLamps = strokedActiveLamps.length > 0 ? strokedActiveLamps : activeLamps;
+    const yellowCount = aspectSourceLamps.filter((g) => g.aspect === 'Yellow').length;
     const aspectSet = new Set<string>();
-    for (const g of grp) aspectSet.add(g.aspect);
-    if (yellowCount >= 2) aspectSet.add('Double Yellow');
-    const orderedAspects = ['Green', 'Double Yellow', 'Yellow', 'Red'].filter((a) => aspectSet.has(a));
+    for (const g of aspectSourceLamps) aspectSet.add(g.aspect);
+    // Only synthesize Double Yellow from 2 single diagonals when both circles actually had diagonal strokes (not Open-Circle placeholders)
+    if (yellowCount >= 2 && strokedActiveLamps.length >= 2) aspectSet.add('Double Yellow');
+    const hasJri = grp.some((g) => g.hasJunctionRouteIndicator);
+    const jriDir = grp.find((g) => g.junctionRouteDirection)?.junctionRouteDirection;
+    const isAutoMarker =
+      Boolean(blockSource && /\bAUTO\b/i.test(blockSource)) ||
+      /^[1-9]\d{3}(?:\([12]\))?$/i.test(firstSpec.normalizedLabel.replace(/^S/, ''));
     const line = hostRail?.lineName ? hostRail.lineName : findNearestLine(cx, cy, blockSource);
     const facing = postFacing || (footTag && footTag.roleCode !== 'T' ? footTag.facing : 'UNKNOWN');
     const directionLabel =
@@ -1023,7 +1063,12 @@ export function runStage3Signals(
           ? 'Station Section'
           : sp.compoundRole === 'distant'
             ? 'Absolute Block'
-            : cls.sectionType;
+            : isAutoMarker
+              ? 'Automatic Section'
+              : cls.sectionType;
+      const sigAspects = ['Green', 'Double Yellow', 'Yellow', 'Red'].filter(
+        (a) => aspectSet.has(a) && !(a === 'Red' && (sp.compoundRole === 'distant' || effectiveSection === 'Absolute Block'))
+      );
 
       signals.push({
         id: `sig_${signals.length + 1}`,
@@ -1035,8 +1080,11 @@ export function runStage3Signals(
         y: cy,
         layer,
         blockSource,
-        aspects: orderedAspects,
+        aspects: sigAspects.length > 0 ? sigAspects : ['Yellow'],
         aspectPatternText: grp.map((g) => g.rawPattern).join(' + '),
+        hasJunctionRouteIndicator: hasJri,
+        junctionRouteDirection: jriDir,
+        isAutomaticMarker: isAutoMarker,
         facing,
         directionLabel,
         postFacing,
@@ -1536,27 +1584,27 @@ export function runStage3Signals(
     const overwhelmingConsensus = Boolean(
       strongCons && maxSideVotes >= 12 && minSideVotes <= Math.floor(maxSideVotes * 0.25)
     );
-    // On unidirectional main rails, align weak/cross-track RFID outliers ONLY when physical geometry & S-tag do not strongly disagree
+    // Align weak/cross-track RFID outliers ONLY when physical post geometry & S-tag do not provide a clear local direction
     if (
       strongCons &&
       s.facing !== 'UNKNOWN' &&
       s.facing !== strongCons &&
-      (!s.postFacing || (overwhelmingConsensus && !(s.footTag && s.footTag.roleCode !== 'T' && s.footTag.facing === s.postFacing)))
+      !s.postFacing &&
+      !(s.footTag && s.footTag.roleCode !== 'T' && s.footTag.facing === s.facing) &&
+      overwhelmingConsensus
     ) {
       s.facing = strongCons;
       s.directionLabel = updateDirLabel(strongCons);
     }
     if (s.facing === 'UNKNOWN') {
+      // Infer facing strictly from same-rail RFID triangle flow or same-rail neighbor topology (never blind layoutMidX)
       let inferred = lineFacingMap.get(vk);
       if (!inferred) {
-        if (s.signalType === 'Distant' || s.signalType === 'Inner Distant') {
-          inferred = s.x < layoutMidX ? 'RIGHT' : 'LEFT';
-        } else {
-          const bandCands = signals.filter((c) => c.id !== s.id && !c.isShunt && sameTrack(c, s));
-          const rightCand = bandCands.find((c) => c.x > s.x + 10);
-          const leftCand = bandCands.find((c) => c.x < s.x - 10);
-          inferred = rightCand && !leftCand ? 'RIGHT' : leftCand && !rightCand ? 'LEFT' : (s.x < layoutMidX ? 'RIGHT' : 'LEFT');
-        }
+        const bandCands = signals.filter((c) => c.id !== s.id && !c.isShunt && c.facing !== 'UNKNOWN' && sameTrack(c, s));
+        const rightVotes = bandCands.filter((c) => c.facing === 'RIGHT').length;
+        const leftVotes = bandCands.filter((c) => c.facing === 'LEFT').length;
+        if (rightVotes > leftVotes && rightVotes >= 2) inferred = 'RIGHT';
+        else if (leftVotes > rightVotes && leftVotes >= 2) inferred = 'LEFT';
       }
       if (inferred) {
         s.facing = inferred;
@@ -1577,10 +1625,24 @@ export function runStage3Signals(
         s.footTag = undefined;
       }
     }
-    // Snap running signal hostRailId to its S-role footTag rail when lamp head offset was closer to an adjacent siding
+    // Only sync hostRailId to S-role footTag when no closer rail sits between signal head and footRail (no cross-track jumps)
     if (!s.isShunt && s.footTag?.roleCode === 'S' && s.footTag.hostRailId && s.footTag.hostRailId !== s.hostRailId) {
       const footRail = trackRailMap.get(s.footTag.hostRailId);
-      if (footRail && Math.abs(s.y - footRail.y) <= Math.max(25 * localScale, measuredTrackGapY * 1.15)) {
+      const curRail = s.hostRailId ? trackRailMap.get(s.hostRailId) : undefined;
+      const interveningRail = footRail
+        ? trackRails.some(
+            (r) =>
+              r.railId !== footRail.railId &&
+              r.railId !== s.hostRailId &&
+              r.y > Math.min(s.y, footRail.y) + 1 &&
+              r.y < Math.max(s.y, footRail.y) - 1
+          )
+        : false;
+      if (
+        footRail &&
+        !interveningRail &&
+        (!curRail || Math.abs(s.y - footRail.y) <= Math.max(12 * localScale, measuredTrackGapY * 0.55))
+      ) {
         s.hostRailId = s.footTag.hostRailId;
         s.line = findNearestLine(s.x, footRail.y, s.blockSource) || footRail.lineName || s.line;
       }
@@ -1602,6 +1664,31 @@ export function runStage3Signals(
     if (hostMain && hostMain.hostRailId && hostMain.hostRailId !== s.hostRailId) {
       s.hostRailId = hostMain.hostRailId;
       s.line = hostMain.line;
+    }
+  }
+
+  // Sync Calling-on signals (e.g. 60A on S60 post) onto their host post Main signal's rail, facing, and foot tag
+  for (const s of signals) {
+    if (!s.isCallingOn) continue;
+    const coBase = extractBaseSignalNum(s.label);
+    const hostMain = signals
+      .filter(
+        (m) =>
+          !m.isShunt &&
+          !m.isCallingOn &&
+          Math.abs(m.y - s.y) <= Math.max(medianLampR * 6.5, 22 * localScale) &&
+          Math.abs(m.x - s.x) <= Math.max(medianLampR * 18, 70 * localScale) &&
+          (!coBase || extractBaseSignalNum(m.label) === coBase)
+      )
+      .sort((a, b) => Math.hypot(a.x - s.x, a.y - s.y) - Math.hypot(b.x - s.x, b.y - s.y))[0];
+    if (hostMain) {
+      s.hostRailId = hostMain.hostRailId;
+      s.line = hostMain.line;
+      if (hostMain.facing !== 'UNKNOWN') {
+        s.facing = hostMain.facing;
+        s.directionLabel = hostMain.directionLabel;
+      }
+      if (hostMain.footTag) s.footTag = hostMain.footTag;
     }
   }
 

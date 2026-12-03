@@ -21,7 +21,7 @@ export function isLoopLineName(line?: string): boolean {
 export interface StrictSignalClassification {
   startsWithS: boolean;
   kind: 'inner_distant' | 'distant' | 'calling_on' | 'shunt' | 'other';
-  sectionType: 'Absolute Block' | 'Station Section';
+  sectionType: 'Absolute Block' | 'Station Section' | 'Automatic Section';
   signalType: string;
   isLoopLine: boolean;
 }
@@ -34,14 +34,40 @@ export interface StrictSignalClassification {
  * - Ends with "A" -> Calling-on, Station Section
  * - All remaining signals -> Station Section; Loop lines -> Starter / Adv Starter; Main line -> Home Signal
  */
+const PRESERVED_TOPOLOGICAL_TYPES = new Set([
+  'MAIN HOME WITH JUNCTION ROUTE INDICATOR',
+  'MAIN HOME WITHOUT JUNCTION ROUTE INDICATOR',
+  'MAIN HOME WITH JUNCTION ROUTE',
+  'MAIN HOME WITHOUT JUNCTION ROUTE',
+  'MAINLINE STARTER',
+  'MAIN LINE STARTER',
+  'LOOPLINE STARTER',
+  'LOOP LINE STARTER',
+  'LINE STARTER',
+  'ADVANCED STARTER',
+  'ADV STARTER',
+  'ADV. STARTER',
+  'ADVANCE STARTER',
+  'AUTOMATIC SIGNAL',
+  'SEMI-AUTOMATIC SIGNAL',
+  'CALLING-ON SIGNAL',
+  'DISTANT',
+  'INNER DISTANT',
+  'IB DISTANT',
+  'IB INNER DISTANT',
+]);
+
 export function classifySignalByStrictRules(
   entrySignal: string,
   line?: string,
-  existingSignalType?: string
+  existingSignalType?: string,
+  existingSectionType?: string
 ): StrictSignalClassification {
   const base = stripSignalQualifier(entrySignal).toUpperCase();
   const loopLine = isLoopLineName(line);
   const startsWithS = /^S[A-Z0-9/-]*/i.test(base);
+  const existingTrim = String(existingSignalType || '').trim();
+  const existingUpper = existingTrim.toUpperCase();
 
   if (/^SH[\s-]?\d+/i.test(base)) {
     return {
@@ -49,6 +75,30 @@ export function classifySignalByStrictRules(
       kind: 'shunt',
       sectionType: 'Station Section',
       signalType: 'Shunt',
+      isLoopLine: loopLine,
+    };
+  }
+
+  // Preserve topological classification already determined by Stage 4 (Home vs Mainline/Loopline/Adv Starter vs Automatic)
+  if (existingTrim && PRESERVED_TOPOLOGICAL_TYPES.has(existingUpper)) {
+    const isAuto = existingUpper.includes('AUTOMATIC') || String(existingSectionType || '').toUpperCase().includes('AUTOMATIC');
+    const isBlock =
+      existingUpper === 'DISTANT' ||
+      existingUpper === 'INNER DISTANT' ||
+      existingUpper === 'IB DISTANT' ||
+      existingUpper === 'IB INNER DISTANT' ||
+      existingUpper.includes('ADV');
+    return {
+      startsWithS,
+      kind: existingUpper.includes('INNER DISTANT')
+        ? 'inner_distant'
+        : existingUpper.includes('DISTANT')
+          ? 'distant'
+          : existingUpper.includes('CALLING')
+            ? 'calling_on'
+            : 'other',
+      sectionType: isAuto ? 'Automatic Section' : isBlock ? 'Absolute Block' : 'Station Section',
+      signalType: existingTrim,
       isLoopLine: loopLine,
     };
   }
@@ -83,19 +133,28 @@ export function classifySignalByStrictRules(
       startsWithS,
       kind: 'calling_on',
       sectionType: 'Station Section',
-      signalType: 'Calling-on',
+      signalType: 'Calling-on Signal',
+      isLoopLine: loopLine,
+    };
+  }
+
+  if (/^S?[1-9]\d{3}(?:\([12]\))?$/i.test(base)) {
+    return {
+      startsWithS,
+      kind: 'other',
+      sectionType: 'Automatic Section',
+      signalType: 'Automatic Signal',
       isLoopLine: loopLine,
     };
   }
 
   if (loopLine) {
-    const existingUpper = String(existingSignalType || '').trim().toUpperCase();
-    const isAdv = existingUpper === 'ADV STARTER' || existingUpper === 'ADVANCE STARTER' || existingUpper === 'ADV. STARTER';
+    const isAdv = existingUpper.includes('ADV');
     return {
       startsWithS,
       kind: 'other',
-      sectionType: 'Station Section',
-      signalType: isAdv ? 'Adv Starter' : 'Starter',
+      sectionType: isAdv ? 'Absolute Block' : 'Station Section',
+      signalType: isAdv ? 'Advanced Starter' : 'Loopline Starter',
       isLoopLine: true,
     };
   }
@@ -104,7 +163,7 @@ export function classifySignalByStrictRules(
     startsWithS,
     kind: 'other',
     sectionType: 'Station Section',
-    signalType: 'Home Signal',
+    signalType: 'Main Home without Junction Route Indicator',
     isLoopLine: false,
   };
 }
@@ -112,9 +171,23 @@ export function classifySignalByStrictRules(
 export function getSignalTypeChoicesForRow(entrySignal: string, line?: string): string[] {
   const cls = classifySignalByStrictRules(entrySignal, line);
   if (cls.kind === 'other' && cls.isLoopLine) {
-    return ['Starter', 'Adv Starter'];
+    return [
+      'Loopline Starter',
+      'Main Home with Junction Route Indicator',
+      'Advanced Starter',
+    ];
   }
-  return ['Home Signal', 'Distant', 'Inner Distant', 'Calling-on', 'Starter', 'Adv Starter'];
+  return [
+    'Distant',
+    'Inner Distant',
+    'Main Home with Junction Route Indicator',
+    'Main Home without Junction Route Indicator',
+    'Calling-on Signal',
+    'Mainline Starter',
+    'Loopline Starter',
+    'Advanced Starter',
+    'Automatic Signal',
+  ];
 }
 
 /**
@@ -714,7 +787,7 @@ export function recalculateDependentTables(
     // Only D and ID signals are Absolute Block; all remaining are Station Section.
     // Loop line remaining signals -> Starter / Adv Starter; Main line remaining signals -> Home Signal.
     if (entry) {
-      const cls = classifySignalByStrictRules(entry, row.cells.line, row.cells.signalType);
+      const cls = classifySignalByStrictRules(entry, row.cells.line, row.cells.signalType, row.cells.sectionType);
 
       if (row.cellMeta.sectionType?.source !== 'manual') {
         row.cells.sectionType = cls.sectionType;

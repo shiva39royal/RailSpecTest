@@ -116,7 +116,7 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     if (/^(?:JN\.?|JUNCTION|STN\.?|CODE|NO\.?|BY|NAME|SIGN|SPL|SPECIAL|CLASS|STANDARD|ORDINARY|TYPE|BLOCK|PANEL|RRI|EI|PI)$/i.test(c)) {
       return true;
     }
-    if (/STATION|STAION|LINE|KM\b|LOC\.|COMM\.|RFID|SIGNALLING|BUILDING|FOG|MODE|AXLE|TOWARDS|FROM\b|ADJACENT|BORDER|FOULING|MARK|REV\.?NO|DRG\.?NO|PREPARED|CHECKED|APPROVED|LEGEND|SECTION|DIVISION|KAVACH|TRACK|POINT|SIGNAL|SHUNT|LOOP|MAIN|NOTES?/i.test(c)) {
+    if (/STATION|STAION|LINE|KM\b|LOC\.|COMM\.|RFID|SIGNALLING|BUILDING|FOG|MODE|AXLE|TOWARDS|FROM\b|ADJACENT|BORDER|FOULING|MARK|REV\.?NO|DRG\.?NO|PREPARED|CHECKED|APPROVED|LEGEND|SECTION|DIVISION|KAVACH|TRACK|POINT|SIGNAL|SHUNT|LOOP|SIDING|DEAD\s*END|MAIN|NOTES?/i.test(c)) {
       return true;
     }
     if (/^(?:FM\d*|R-?\d+[A-Z0-9-]*|S\d+[A-Z]?|C\d+[A-Z]?|P-?\d+[A-Z]?|DP\d+[A-Z]?|N-?\d+|SH\d+[A-Z]?|CO\d+[A-Z]?|ID\d+[A-Z]?|D\d+[A-Z]?|\d+(?:\.\d+)?[A-Z]?|\d+m|[SNTGLAX]|DN|UP|STOP|LC|IB|BSL|LSS)$/i.test(c)) {
@@ -576,19 +576,19 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
   for (const t of allTexts) {
     if (/(?:^\s*NOTES?\s*[:.-]?$|\bLEGEND\s*[:.-]?$|\bREVISION\s*HISTORY)/i.test(t.clean)) {
       noteBoxZones.push({
-        minX: t.x - 30 * scaleFactor,
-        minY: t.y - 60 * scaleFactor,
-        maxX: t.x + 180 * scaleFactor,
-        maxY: t.y + 12 * scaleFactor,
+        minX: Math.max(activeMinX, t.x - 30 * scaleFactor),
+        minY: activeMinY,
+        maxX: Math.min(activeMaxX, t.x + 280 * scaleFactor),
+        maxY: t.y + 8 * scaleFactor,
       });
     }
   }
-  // Detect structured Title/Signature corner block (CHECKED / DRAWN / REVISION / S.C.RLY.DRG / SIGNAL & TELECOMM)
+  // Detect structured Title/Signature/Legend corner block (CHECKED / DRAWN / REVISION / S.C.RLY.DRG / SIGNAL & TELECOMM)
   const titleMarkers = allTexts.filter(
     (t) =>
-      t.y <= activeMinY + effectiveHeight * 0.38 &&
-      t.x >= activeMinX + effectiveWidth * 0.48 &&
-      /(?:\bCHECKED\b|\bDRAWN\b|\bREVISION\b|\bS\.?C\.?RLY\.?DRG|\bSIGNAL\s*&\s*TELECOMM|\bREF:\s*SIG\.?PLAN|\bKAVACH\b|\bPREPARED\b)/i.test(
+      t.y <= activeMinY + effectiveHeight * 0.36 &&
+      (t.x >= activeMinX + effectiveWidth * 0.48 || /\b(?:REVISION\s*HISTORY|ALT\.?\s*NO)\b/i.test(t.clean)) &&
+      /(?:\bCHECKED\b|\bDRAWN\b|\bREVISION\b|\bALT\.?\s*NO\b|\bS\.?C\.?RLY\.?DRG|\bSIGNAL\s*&\s*TELECOMM|\bREF:\s*SIG\.?PLAN|\bKAVACH\b|\bPREPARED\b)/i.test(
         t.clean
       )
   );
@@ -786,7 +786,7 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
       visitedOctSeg[i] = true;
       const comp = [segMids[i]];
       const q = [segMids[i]];
-      while (q.length > 0 && comp.length <= 16) {
+      while (q.length > 0 && comp.length <= 24) {
         const cur = q.shift()!;
         for (const cand of segGrid.queryRadius(cur.x, cur.y, maxOctEdgeLen * 1.4)) {
           if (visitedOctSeg[cand.idx]) continue;
@@ -797,9 +797,35 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
           }
         }
       }
-      if (comp.length >= 6 && comp.length <= 10) {
+      // Peel degree-1 external leaves (JRI legs '<', '>', '/' or post stems) before testing octagon cycle
+      let core = [...comp];
+      if (core.length > 6 && core.length <= 24) {
+        let changed = true;
+        while (changed && core.length > 6) {
+          changed = false;
+          const nextCore: typeof core = [];
+          for (let ai = 0; ai < core.length; ai++) {
+            const sa = core[ai].s;
+            let p1Deg = 0;
+            let p2Deg = 0;
+            for (let bi = 0; bi < core.length; bi++) {
+              if (ai === bi) continue;
+              const sb = core[bi].s;
+              if (Math.hypot(sa.x1 - sb.x1, sa.y1 - sb.y1) <= snapTol || Math.hypot(sa.x1 - sb.x2, sa.y1 - sb.y2) <= snapTol) p1Deg++;
+              if (Math.hypot(sa.x2 - sb.x1, sa.y2 - sb.y1) <= snapTol || Math.hypot(sa.x2 - sb.x2, sa.y2 - sb.y2) <= snapTol) p2Deg++;
+            }
+            if (p1Deg === 0 || p2Deg === 0) {
+              changed = true;
+            } else {
+              nextCore.push(core[ai]);
+            }
+          }
+          core = nextCore;
+        }
+      }
+      if (core.length >= 6 && core.length <= 10) {
         let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-        for (const m of comp) {
+        for (const m of core) {
           if (m.s.x1 < minX) minX = m.s.x1;
           if (m.s.x2 < minX) minX = m.s.x2;
           if (m.s.x1 > maxX) maxX = m.s.x1;
@@ -816,8 +842,8 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
             x: (minX + maxX) * 0.5,
             y: (minY + maxY) * 0.5,
             r: (w + h) * 0.25,
-            blockSource: comp[0].s.blockSource || 'LINE_OCTAGON',
-            layer: comp[0].s.layer,
+            blockSource: core[0].s.blockSource || 'LINE_OCTAGON',
+            layer: core[0].s.layer,
           });
         }
       }
@@ -872,15 +898,123 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
   }
   const chordGrid = new SpatialGrid(chordSegments, Math.max(4, 6 * scaleFactor));
 
+  const solidBlankedCircles: Array<{ x: number; y: number; r: number }> = detectedCircles
+    .filter((c) => c.blockSource === 'SOLID_FILL_LAMP')
+    .map((c) => ({ x: c.x, y: c.y, r: c.r }));
+  const hatchFillStrips: Array<{ x: number; y: number; minX: number; maxX: number; minY: number; maxY: number; w: number; h: number }> = [];
+  const ingestFillLoop = (pts: CadPoint[]) => {
+    if (!pts || pts.length < 3) return;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const p of pts) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    const w = maxX - minX;
+    const h = maxY - minY;
+    if (w >= 0.8 && h >= 0.8 && w <= cad.bounds.width * 0.03 && Math.min(w, h) / Math.max(w, h) >= 0.72) {
+      solidBlankedCircles.push({ x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5, r: (w + h) * 0.25 });
+    } else if (
+      (w >= 0.35 || h >= 0.35) &&
+      w <= cad.bounds.width * 0.03 &&
+      h <= cad.bounds.height * 0.03
+    ) {
+      hatchFillStrips.push({
+        x: (minX + maxX) * 0.5,
+        y: (minY + maxY) * 0.5,
+        minX,
+        maxX,
+        minY,
+        maxY,
+        w,
+        h,
+      });
+    }
+  };
+  for (const e of cad.entities) {
+    if (e.type === 'HATCH' || e.type === 'SOLID') {
+      if (e.points && e.points.length >= 3) {
+        ingestFillLoop(e.points);
+      }
+      if (e.paths && e.paths.length > 0) {
+        const flatPts = e.paths.flat();
+        ingestFillLoop(flatPts);
+      }
+    }
+  }
+  const hatchStripGrid = new SpatialGrid(hatchFillStrips, Math.max(4, 6 * scaleFactor));
   const circleAspects: CircleAspect[] = [];
   const strokedAspects: CircleAspect[] = [];
   const unstrokedCircles: typeof detectedCircles = [];
   for (const c of detectedCircles) {
+    let isBlanked =
+      c.blockSource === 'SOLID_FILL_LAMP' ||
+      solidBlankedCircles.some((sc) => sc !== c && Math.hypot(sc.x - c.x, sc.y - c.y) <= Math.max(c.r, sc.r) * 0.42);
+    if (!isBlanked && hatchFillStrips.length > 0) {
+      const localStrips = hatchStripGrid.queryRadius(c.x, c.y, c.r * 1.25).filter(
+        (st) =>
+          st.minX >= c.x - c.r * 1.18 &&
+          st.maxX <= c.x + c.r * 1.18 &&
+          st.minY >= c.y - c.r * 1.18 &&
+          st.maxY <= c.y + c.r * 1.18 &&
+          st.w <= c.r * 2.4 &&
+          st.h <= c.r * 2.4
+      );
+      if (localStrips.length >= 4) {
+        const sMinX = Math.min(...localStrips.map((st) => st.minX));
+        const sMaxX = Math.max(...localStrips.map((st) => st.maxX));
+        const sMinY = Math.min(...localStrips.map((st) => st.minY));
+        const sMaxY = Math.max(...localStrips.map((st) => st.maxY));
+        if (sMaxX - sMinX >= c.r * 1.1 && sMaxY - sMinY >= c.r * 1.1) {
+          isBlanked = true;
+        }
+      }
+    }
+
+    // Detect external Junction Route Indicator ('<', '>', '/') legs extending out from rim
+    let jriLeft = 0;
+    let jriRight = 0;
+    for (const s of chordGrid.queryRadius(c.x, c.y, c.r * 2.5)) {
+      const d1 = Math.hypot(s.x1 - c.x, s.y1 - c.y);
+      const d2 = Math.hypot(s.x2 - c.x, s.y2 - c.y);
+      const dInner = Math.min(d1, d2);
+      const dOuter = Math.max(d1, d2);
+      if (dInner < c.r * 0.72 || dInner > c.r * 1.28) continue;
+      if (dOuter < c.r * 1.38 || dOuter > c.r * 3.4) continue;
+      const angleDeg = ((Math.atan2(s.y2 - s.y1, s.x2 - s.x1) * 180) / Math.PI + 180) % 180;
+      if (!((angleDeg >= 18 && angleDeg <= 72) || (angleDeg >= 108 && angleDeg <= 162))) continue;
+      const outerX = d1 > d2 ? s.x1 : s.x2;
+      if (outerX < c.x - c.r * 0.5) jriLeft++;
+      else if (outerX > c.x + c.r * 0.5) jriRight++;
+    }
+    const hasJunctionRouteIndicator = jriLeft >= 1 || jriRight >= 1;
+    const junctionRouteDirection: 'LEFT' | 'RIGHT' | undefined =
+      jriLeft > jriRight ? 'LEFT' : jriRight > jriLeft ? 'RIGHT' : undefined;
+
+    if (isBlanked) {
+      const caBlank: CircleAspect = {
+        x: c.x,
+        y: c.y,
+        r: c.r,
+        aspect: 'Yellow',
+        rawPattern: 'Blanked(Black)',
+        hasStrokes: false,
+        isBlanked: true,
+        hasJunctionRouteIndicator,
+        junctionRouteDirection,
+        blockSource: c.blockSource,
+        layer: c.layer,
+      };
+      circleAspects.push(caBlank);
+      continue;
+    }
+
     let horiz = 0, vert = 0, diagPos = 0, diagNeg = 0;
-    for (const s of chordGrid.queryRadius(c.x, c.y, c.r * 1.45)) {
-      if (Math.hypot(s.mx - c.x, s.my - c.y) > c.r * 0.9) continue;
-      if (s.len < c.r * 0.55 || s.len > c.r * 2.6) continue;
-      if (Math.hypot(s.x1 - c.x, s.y1 - c.y) > c.r * 1.35 || Math.hypot(s.x2 - c.x, s.y2 - c.y) > c.r * 1.35) continue;
+    for (const s of chordGrid.queryRadius(c.x, c.y, c.r * 1.25)) {
+      if (Math.hypot(s.mx - c.x, s.my - c.y) > c.r * 0.52) continue;
+      if (s.len < c.r * 0.55 || s.len > c.r * 2.4) continue;
+      if (Math.hypot(s.x1 - c.x, s.y1 - c.y) > c.r * 1.14 || Math.hypot(s.x2 - c.x, s.y2 - c.y) > c.r * 1.14) continue;
       const angleDeg = ((Math.atan2(s.y2 - s.y1, s.x2 - s.x1) * 180) / Math.PI + 180) % 180;
       if (angleDeg <= 18 || angleDeg >= 162) horiz++;
       else if (angleDeg >= 72 && angleDeg <= 108) vert++;
@@ -889,6 +1023,24 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     }
     if (horiz + vert + diagPos + diagNeg === 0) {
       unstrokedCircles.push(c);
+      continue;
+    }
+
+    // Residual hatch strips from a solid black blanked circle (4+ parallel horizontal/vertical chords) -> treat as blanked chamber
+    if ((horiz >= 4 && vert === 0 && diagPos === 0 && diagNeg === 0) || (vert >= 4 && horiz === 0 && diagPos === 0 && diagNeg === 0)) {
+      circleAspects.push({
+        x: c.x,
+        y: c.y,
+        r: c.r,
+        aspect: 'Yellow',
+        rawPattern: 'Blanked(Black)',
+        hasStrokes: false,
+        isBlanked: true,
+        hasJunctionRouteIndicator,
+        junctionRouteDirection,
+        blockSource: c.blockSource,
+        layer: c.layer,
+      });
       continue;
     }
 
@@ -907,7 +1059,18 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
       aspect = 'Yellow';
       rawPattern = 'Cross-Diagonal(Yellow)';
     }
-    const caObj: CircleAspect = { x: c.x, y: c.y, r: c.r, aspect, rawPattern, hasStrokes: true, blockSource: c.blockSource, layer: c.layer };
+    const caObj: CircleAspect = {
+      x: c.x,
+      y: c.y,
+      r: c.r,
+      aspect,
+      rawPattern,
+      hasStrokes: true,
+      hasJunctionRouteIndicator,
+      junctionRouteDirection,
+      blockSource: c.blockSource,
+      layer: c.layer,
+    };
     circleAspects.push(caObj);
     strokedAspects.push(caObj);
   }
@@ -974,9 +1137,25 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     if (hasNeighborLamp) multiLampRadii.push(ca.r);
   }
   const basisRadii = (multiLampRadii.length >= 4 ? multiLampRadii : activeCircleAspects.map((ca) => ca.r)).sort((a, b) => a - b);
-  const anchorPctIdx = multiLampRadii.length >= 4 ? Math.floor(basisRadii.length * 0.65) : Math.floor(basisRadii.length * 0.6);
-  const prelimMedR = basisRadii.length > 0 ? basisRadii[anchorPctIdx] : 1.5;
-  const mainRadii = basisRadii.filter((r) => r >= prelimMedR * 0.58 && r <= prelimMedR * 1.75);
+  // Pick densest radius-weighted modal cluster across multi-lamp chains (prevents tiny 0.65 dots/rivets or oversized 2x markers from hijacking real lamps)
+  const modalPool =
+    basisRadii.filter((rr) => rr >= 0.85).length >= 6
+      ? basisRadii.filter((rr) => rr >= 0.85)
+      : basisRadii;
+  let modalR = modalPool.length > 0 ? modalPool[Math.floor(modalPool.length * 0.5)] : 1.5;
+  if (modalPool.length >= 6) {
+    let bestBinScore = -1;
+    for (const rCand of modalPool) {
+      const cnt = modalPool.filter((rr) => rr >= rCand * 0.78 && rr <= rCand * 1.28).length;
+      const binScore = cnt * Math.min(2.2, Math.sqrt(rCand));
+      if (binScore > bestBinScore) {
+        bestBinScore = binScore;
+        modalR = rCand;
+      }
+    }
+  }
+  const prelimMedR = modalR;
+  const mainRadii = basisRadii.filter((r) => r >= prelimMedR * 0.72 && r <= prelimMedR * 1.65);
   const medianLampR = mainRadii.length > 0 ? mainRadii[Math.floor(mainRadii.length / 2)] : prelimMedR;
   const localScale = basisRadii.length > 0 ? Math.max(0.45, Math.min(2.4, medianLampR / 1.5)) : scaleFactor;
 
@@ -1157,10 +1336,16 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     Math.max(40, Math.max(effectiveHeight * 0.15, 80))
   );
 
-  // Restrict main signal head clusters to uniform main lamp radii outside Quarter-Domes & tables
+  // Restrict main signal head clusters to uniform main lamp radii outside Quarter-Domes, LC Gate Booms & tables
+  const boomTextPoints = allTexts
+    .filter((t) => /\bBOOM\b/i.test(t.clean))
+    .map((t) => ({ x: t.x, y: t.y }));
   const mainCircleAspects = circleAspects.filter((ca) => {
     if (isInNonTrackZone(ca.x, ca.y)) return false;
-    if (ca.r < medianLampR * 0.58 || ca.r > medianLampR * 1.75) return false;
+    if (ca.r < medianLampR * 0.72 || ca.r > medianLampR * 1.75) return false;
+    if (boomTextPoints.some((bp) => Math.hypot(bp.x - ca.x, bp.y - ca.y) <= Math.max(14 * localScale, medianLampR * 10))) {
+      return false;
+    }
     const inDome = quarterDomes.some(
       (qd) => ca.x >= qd.minX && ca.x <= qd.maxX && ca.y >= qd.minY && ca.y <= qd.maxY
     );
@@ -1186,6 +1371,8 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
       for (const other of aspectGrid.queryRadius(cur.x, cur.y, maxR * 3.8)) {
         if (visitedC[other.idx]) continue;
         const pairMaxR = Math.max(cur.r, other.r);
+        const pairMinR = Math.min(cur.r, other.r);
+        if (pairMinR / Math.max(pairMaxR, 1e-4) < 0.72) continue;
         const dx = Math.abs(cur.x - other.x);
         const dy = Math.abs(cur.y - other.y);
         if (((dy <= pairMaxR * 1.2 && dx <= pairMaxR * 3.4) || (dx <= pairMaxR * 1.2 && dy <= pairMaxR * 3.4)) && grp.length < 6) {
@@ -1266,7 +1453,7 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
   }
 
   const rawHorizSegs: Array<{ y: number; x1: number; x2: number }> = [];
-  const minTrackSegLen = Math.max(effectiveWidth * 0.04, 16 * Math.max(localScale, medianLampR * 0.7));
+  const minTrackSegLen = Math.max(effectiveWidth * 0.025, 12 * Math.max(localScale, medianLampR * 0.7));
   for (const h of horizSegsAll) {
     if (h.len < minTrackSegLen) continue;
     if (isHorizInExcludedTable(h.x1, h.x2, h.y)) continue;
@@ -1505,7 +1692,9 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     }
     const normalized = normalizeLineName(best || (host ? `TRACK_${host.railId}` : 'MAIN LINE'));
     if (blkUpper.includes('LOOP') && !normalized.includes('LOOP')) {
-      return 'COMMON LOOP LINE';
+      // Only promote to COMMON LOOP LINE if a genuine loop rail exists in this layout
+      const hasLoopRail = namedTrackRails.some((r) => /LOOP/i.test(r.lineName || ''));
+      if (hasLoopRail) return 'COMMON LOOP LINE';
     }
     return normalized;
   };

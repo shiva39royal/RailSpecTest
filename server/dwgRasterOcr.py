@@ -41,15 +41,25 @@ def clean_dwg_ocr_token(raw: str) -> str:
     if not raw:
         return ""
     s = re.sub(r'^[\[\{\|\\"\'`_=~,;.-]+', '', raw.strip())
-    s = re.sub(r'[\]\}\\|"\'`_=~,;.-]+$', '', s).strip()
+    while s and s[-1] in ']}\\|"\'`_=~,;.-)':
+        if s[-1] == ')' and s.count('(') >= s.count(')') and '(' in s:
+            break
+        s = s[:-1]
+    s = s.strip()
     if not s:
         return ""
     up = s.upper()
     if re.match(r'^\([A-Z]{2,6}\)$', up):
         return up
-    s = s.strip('()').strip()
+    if len(s) >= 3 and s.startswith('(') and s.endswith(')') and '(' not in s[1:-1]:
+        s = s[1:-1].strip()
+    elif len(s) >= 5 and s.startswith('(') and s.endswith('))'):
+        s = s[1:-1].strip()
     if not s:
         return ""
+    m_auto_unclosed = re.match(r'^(S?[1-9]\d{3})\(([12])$', s, re.IGNORECASE)
+    if m_auto_unclosed:
+        s = f"{m_auto_unclosed.group(1).upper()}({m_auto_unclosed.group(2)})"
     up = s.upper()
 
     if '/' in up:
@@ -159,6 +169,16 @@ def load_input(path: str):
             py1 = max(float(p["y"] if isinstance(p, dict) else p[1]) for p in pts)
             bw, bh = px1 - px0, py1 - py0
             n_v = len(pts)
+            # Treat closed circular SPLINEs (vectorized signal lamp rims) as circles, not text strokes
+            if etype == "SPLINE" and n_v >= 8 and bw > 0.4 and bh > 0.4:
+                p_first_x = float(pts[0]["x"] if isinstance(pts[0], dict) else pts[0][0])
+                p_first_y = float(pts[0]["y"] if isinstance(pts[0], dict) else pts[0][1])
+                p_last_x = float(pts[-1]["x"] if isinstance(pts[-1], dict) else pts[-1][0])
+                p_last_y = float(pts[-1]["y"] if isinstance(pts[-1], dict) else pts[-1][1])
+                close_d = math.hypot(p_last_x - p_first_x, p_last_y - p_first_y)
+                if close_d <= max(bw, bh) * 0.28 and min(bw, bh) / max(bw, bh) >= 0.72:
+                    circles.append(((px0 + px1) * 0.5, (py0 + py1) * 0.5, (bw + bh) * 0.25))
+                    return
             for i in range(n_v - 1):
                 p1, p2 = pts[i], pts[i + 1]
                 x1 = float(p1["x"] if isinstance(p1, dict) else p1[0])
@@ -333,23 +353,36 @@ def run_dwg_pipeline(meta, segs, circles):
     def exec_tile_ocr(job):
         idx, tb, sc, img, psm = job
         tx0, ty0, tx1, ty1 = tb
-        raw_hits = ocr_image_tsv(img, psm=psm)
-        if _rapid_ocr is not None and psm == 11:
+        raw_hits = []
+        # Tight-crop to ink pixels to avoid scanning large empty margins in ONNX det
+        dark_ys, dark_xs = np.where(img < 200)
+        if dark_xs.size < 25:
+            return []
+        crop_x0 = max(0, int(dark_xs.min()) - 20)
+        crop_y0 = max(0, int(dark_ys.min()) - 20)
+        crop_x1 = min(img.shape[1], int(dark_xs.max()) + 21)
+        crop_y1 = min(img.shape[0], int(dark_ys.max()) + 21)
+        crop_img = img[crop_y0:crop_y1, crop_x0:crop_x1]
+        if _rapid_ocr is not None:
             try:
-                res, _ = _rapid_ocr(img)
+                res, _ = _rapid_ocr(crop_img)
                 for box, txt, score in (res or []):
-                    if score >= 0.45 and txt:
+                    if score >= 0.40 and txt:
                         xs_b = [p[0] for p in box]
                         ys_b = [p[1] for p in box]
                         raw_hits.append((
                             txt.strip(),
                             float(score) * 100.0,
-                            sum(xs_b) / 4.0,
-                            sum(ys_b) / 4.0,
+                            crop_x0 + sum(xs_b) / 4.0,
+                            crop_y0 + sum(ys_b) / 4.0,
                             max(ys_b) - min(ys_b),
                         ))
             except Exception:
                 pass
+        # Fall back to Tesseract only when PaddleOCR is unavailable or yields zero hits
+        if not raw_hits:
+            for rt, cf, rx, ry, rh in ocr_image_tsv(crop_img, psm=psm):
+                raw_hits.append((rt, cf, crop_x0 + rx, crop_y0 + ry, rh))
         hits = []
         for raw_txt, conf, px, py, ph in raw_hits:
             clean = clean_dwg_ocr_token(raw_txt)
@@ -369,22 +402,27 @@ def run_dwg_pipeline(meta, segs, circles):
 
     raw_annotations = []
     if jobs:
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            for tile_hits in ex.map(exec_tile_ocr, jobs):
-                raw_annotations.extend(tile_hits)
+        if _rapid_ocr is not None:
+            # Sequential calls avoid ONNXRuntime CPU thread thrashing across huge tiles
+            for job in jobs:
+                raw_annotations.extend(exec_tile_ocr(job))
+        else:
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                for tile_hits in ex.map(exec_tile_ocr, jobs):
+                    raw_annotations.extend(tile_hits)
 
     head_labels = {}
     review_cands = meta.get("reviewCandidates", []) or []
     if review_cands and segs:
         non_rail_segs = []
         non_rail_pts = []
-        rail_cap = char_h * 8.5
+        rail_cap = char_h * 4.5
         for seg in segs:
             dx = abs(seg[2] - seg[0])
             dy = abs(seg[3] - seg[1])
-            if (dx > rail_cap and dy <= char_h * 0.25) or (dy > rail_cap and dx <= char_h * 0.25):
+            if (dx > rail_cap and dy <= char_h * 0.30) or (dy > rail_cap and dx <= char_h * 0.30):
                 continue
-            if seg[4] > char_h * 12.0 or seg[5] > char_h * 12.0:
+            if seg[4] > char_h * 4.5 or seg[5] > char_h * 4.5:
                 continue
             non_rail_segs.append(seg)
             non_rail_pts.append(((seg[0] + seg[2]) * 0.5, (seg[1] + seg[3]) * 0.5))
@@ -406,41 +444,55 @@ def run_dwg_pipeline(meta, segs, circles):
                 for li in loc_idxs:
                     s = non_rail_segs[li]
                     mx, my = non_rail_pts[li]
-                    if (h_min_x - char_h * 0.15 <= mx <= h_max_x + char_h * 0.15) and (h_min_y - char_h * 0.15 <= my <= h_max_y + char_h * 0.15) and s[6] <= 3:
+                    if (h_min_x - char_h * 0.25 <= mx <= h_max_x + char_h * 0.25) and (h_min_y - char_h * 0.25 <= my <= h_max_y + char_h * 0.25):
                         continue
                     loc_segs.append(s)
                 if not loc_segs:
                     continue
-                span_x = max(char_h * 8.0, (h_max_x - h_min_x) + char_h * 7.0)
-                span_y = char_h * 5.0
-                corridors = [
-                    (hx - span_x * 0.5, h_max_y - char_h * 0.2, hx + span_x * 0.5, h_max_y + span_y),
-                    (hx - span_x * 0.5, h_min_y - span_y, hx + span_x * 0.5, h_min_y + char_h * 0.2),
-                    (h_min_x - span_x * 0.7, hy - span_y * 0.6, h_min_x + char_h * 0.3, hy + span_y * 0.6),
-                    (h_max_x - char_h * 0.3, hy - span_y * 0.6, h_max_x + span_x * 0.7, hy + span_y * 0.6),
-                ]
-                head_jobs.append((hid, corridors, loc_segs))
+                span_x = max(char_h * 11.0, (h_max_x - h_min_x) + char_h * 8.0)
+                span_y = char_h * 5.2
+                # Single unified clean window around each head (avoids 4x slow re-runs while keeping multi-token lines intact)
+                box = (hx - span_x, hy - span_y, hx + span_x, hy + span_y)
+                head_jobs.append((hid, box, loc_segs))
 
             def exec_head_job(hjob):
-                hid, corridors, loc_segs = hjob
+                hid, box, loc_segs = hjob
+                cx0, cy0, cx1, cy1 = box
                 glyph_bhs = sorted(
-                    s[5] for s in loc_segs if char_h * 0.12 <= s[5] <= char_h * 0.85 and s[4] <= char_h * 0.85
+                    s[5] for s in loc_segs if char_h * 0.12 <= s[5] <= char_h * 0.95 and s[4] <= char_h * 0.95
                 )
                 label_char_h = (
-                    max(char_h * 0.35, min(char_h * 0.85, glyph_bhs[int(len(glyph_bhs) * 0.65)]))
+                    max(char_h * 0.35, min(char_h * 0.90, glyph_bhs[int(len(glyph_bhs) * 0.65)]))
                     if glyph_bhs
                     else char_h * 0.55
                 )
-                z_scale = max(0.1, min(90.0, 48.0 / max(label_char_h, 1e-4)))
-                found = []
-                for cb in corridors:
-                    cx0, cy0, cx1, cy1 = cb
-                    c_segs = [s for s in loc_segs if max(s[0], s[2]) >= cx0 and min(s[0], s[2]) <= cx1 and max(s[1], s[3]) >= cy0 and min(s[1], s[3]) <= cy1]
-                    if len(c_segs) < 3:
-                        continue
-                    img = render_tile(cb, c_segs, [], char_h, z_scale, strip_long_rails=True)
-                    if np.count_nonzero(img < 200) < 15:
-                        continue
+                z_scale = max(8.0, min(60.0, 28.0 / max(label_char_h, 1e-4)))
+                c_segs = [s for s in loc_segs if max(s[0], s[2]) >= cx0 and min(s[0], s[2]) <= cx1 and max(s[1], s[3]) >= cy0 and min(s[1], s[3]) <= cy1]
+                if len(c_segs) < 3:
+                    return hid, []
+                img = render_tile(box, c_segs, [], char_h, z_scale, strip_long_rails=True)
+                if np.count_nonzero(img < 200) < 15:
+                    return hid, []
+
+                corridor_hits = []
+                if _rapid_ocr is not None:
+                    try:
+                        res_c, _ = _rapid_ocr(img)
+                        for rbox, txt, score in (res_c or []):
+                            if txt and float(score) >= 0.35:
+                                xs_b = [p[0] for p in rbox]
+                                ys_b = [p[1] for p in rbox]
+                                clean = clean_dwg_ocr_token(txt.strip())
+                                if not clean:
+                                    continue
+                                wx = cx0 + (sum(xs_b) / 4.0 / z_scale)
+                                wy = cy1 - (sum(ys_b) / 4.0 / z_scale)
+                                wh = max(0.5, (max(ys_b) - min(ys_b)) / z_scale)
+                                corridor_hits.append((clean, wx, wy, wh, float(score) * 100.0))
+                    except Exception:
+                        pass
+
+                if not corridor_hits:
                     inv = (img < 200).astype(np.uint8) * 255
                     dil_w = max(3, int(round(label_char_h * z_scale * 0.36)))
                     dil_h = max(2, int(round(label_char_h * z_scale * 0.14)))
@@ -460,26 +512,16 @@ def run_dwg_pipeline(meta, segs, circles):
                         w_cx = cx0 + ((bx + bw_px * 0.5) / z_scale)
                         w_cy = cy1 - ((by + bh_px * 0.5) / z_scale)
                         word_crops.append((padded, w_cx, w_cy, bh_px / z_scale))
-
-                    corridor_hits = []
                     if not word_crops:
-                        for psm in (8, 7):
-                            for raw_txt, conf, px, py, ph in ocr_image_tsv(
-                                img, psm=psm, whitelist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-"
-                            ):
+                        for psm in (11, 6):
+                            for raw_txt, conf, px, py, ph in ocr_image_tsv(img, psm=psm, whitelist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/()-"):
                                 clean = clean_dwg_ocr_token(raw_txt)
                                 if not clean:
                                     continue
                                 if re.match(r'^\d{1,2}$', clean) and conf < 38:
                                     continue
-                                if re.match(r'^(?:C\d|\d{1,3}A|D\d+[A-Z]?)$', clean, re.IGNORECASE) and conf < 45:
-                                    continue
-                                wx = cx0 + (px / z_scale)
-                                wy = cy1 - (py / z_scale)
-                                corridor_hits.append((clean, wx, wy, max(0.5, ph / z_scale), conf))
+                                corridor_hits.append((clean, cx0 + px / z_scale, cy1 - py / z_scale, max(0.5, ph / z_scale), conf))
                     else:
-                        # Stitch all isolated word crops vertically into ONE image per corridor
-                        # so Tesseract runs 1x per corridor instead of once per word crop.
                         max_w = max(wc[0].shape[1] for wc in word_crops)
                         sep_h = 36
                         strip_parts = []
@@ -487,87 +529,86 @@ def run_dwg_pipeline(meta, segs, circles):
                         cur_y = 0
                         for wc_img, w_cx, w_cy, w_h in word_crops:
                             if wc_img.shape[1] < max_w:
-                                pad_r = max_w - wc_img.shape[1]
-                                wc_img = cv2.copyMakeBorder(wc_img, 0, 0, 0, pad_r, cv2.BORDER_CONSTANT, value=255)
+                                wc_img = cv2.copyMakeBorder(wc_img, 0, 0, 0, max_w - wc_img.shape[1], cv2.BORDER_CONSTANT, value=255)
                             strip_parts.append(wc_img)
                             y_ranges.append((cur_y, cur_y + wc_img.shape[0], w_cx, w_cy, w_h))
                             cur_y += wc_img.shape[0] + sep_h
                             strip_parts.append(np.full((sep_h, max_w), 255, dtype=np.uint8))
                         stitched = np.vstack(strip_parts[:-1]) if len(strip_parts) > 1 else strip_parts[0]
-                        for raw_txt, conf, _, py, _ in ocr_image_tsv(
-                            stitched, psm=6, whitelist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-"
-                        ):
+                        for raw_txt, conf, _, py, _ in ocr_image_tsv(stitched, psm=6, whitelist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/()-"):
                             clean = clean_dwg_ocr_token(raw_txt)
                             if not clean:
                                 continue
                             if re.match(r'^\d{1,2}$', clean) and conf < 38:
-                                continue
-                            if re.match(r'^(?:C\d|\d{1,3}A|D\d+[A-Z]?)$', clean, re.IGNORECASE) and conf < 45:
                                 continue
                             matched_meta = None
                             for y0_r, y1_r, w_cx, w_cy, w_h in y_ranges:
                                 if y0_r - 8 <= py <= y1_r + 8:
                                     matched_meta = (w_cx, w_cy, w_h)
                                     break
-                            if not matched_meta and y_ranges:
-                                matched_meta = min(
-                                    ((abs(((y0_r + y1_r) * 0.5) - py), w_cx, w_cy, w_h) for y0_r, y1_r, w_cx, w_cy, w_h in y_ranges),
-                                    key=lambda item: item[0],
-                                )[1:]
                             if matched_meta:
                                 corridor_hits.append((clean, matched_meta[0], matched_meta[1], max(0.5, matched_meta[2]), conf))
 
-                    # Merge adjacent or stacked space-separated head tokens (e.g. SO+3->S03, S+04->S04, 101+ID, S1+0->S10, 201+ID02)
-                    if len(corridor_hits) >= 2:
-                        by_x = sorted(corridor_hits, key=lambda h: h[1])
-                        merged_extra = []
-                        for ai in range(len(by_x)):
-                            t1, x1, y1, h1, c1 = by_x[ai]
-                            up1 = t1.upper()
-                            for aj in range(ai + 1, len(by_x)):
-                                t2, x2, y2, h2, c2 = by_x[aj]
-                                if x2 - x1 > label_char_h * 6.0:
-                                    break
-                                up2 = t2.upper()
-                                dy = abs(y2 - y1)
-                                dx = x2 - x1
-                                same_line = dy <= label_char_h * 0.85 and dx >= label_char_h * 0.12
-                                stacked = dy <= label_char_h * 2.4 and dx <= label_char_h * 2.2
-                                if not (same_line or stacked):
-                                    continue
-                                if re.match(r'^(?:S|D|ID)?\d{1,3}$', up1) and up2 in ('ID', 'D', '1D') and same_line:
-                                    suf = 'ID' if up2 in ('ID', '1D') else 'D'
-                                    merged_extra.append((f"{up1} {suf}" if suf == 'ID' else f"{up1}{suf}", (x1 + x2) * 0.5, (y1 + y2) * 0.5, max(h1, h2), min(c1, c2)))
-                                elif re.match(r'^S\d$', up1) and up2 in ('0', 'O') and same_line:
-                                    merged_extra.append((f"{up1}0", (x1 + x2) * 0.5, (y1 + y2) * 0.5, max(h1, h2), min(c1, c2)))
-                                elif re.match(r'^\d{2,3}$', up1) and re.match(r'^(?:ID|D|S)\d{1,3}$', up2) and same_line:
-                                    merged_extra.append((f"{up1}/{up2}", (x1 + x2) * 0.5, (y1 + y2) * 0.5, max(h1, h2), min(c1, c2)))
-                                elif re.match(r'^S[O0Q]$', up1) and re.match(r'^(?:0?[1-9]|\d{2,3})$', up2):
-                                    d_clean = up2.lstrip('0') or '0'
-                                    s_lbl = f"S0{d_clean}" if len(d_clean) == 1 else f"S{up2}"
-                                    merged_extra.append((s_lbl, (x1 + x2) * 0.5, (y1 + y2) * 0.5, max(h1, h2), min(c1, c2)))
-                                elif re.match(r'^(?:0?[1-9]|\d{2,3})$', up1) and re.match(r'^S[O0Q]$', up2) and not same_line:
-                                    d_clean = up1.lstrip('0') or '0'
-                                    s_lbl = f"S0{d_clean}" if len(d_clean) == 1 else f"S{up1}"
-                                    merged_extra.append((s_lbl, (x1 + x2) * 0.5, (y1 + y2) * 0.5, max(h1, h2), min(c1, c2)))
-                                elif up1 == 'S' and re.match(r'^(?:0?\d{1,3})$', up2):
-                                    s_lbl = f"S0{up2}" if len(up2) == 1 else f"S{up2}"
-                                    merged_extra.append((s_lbl, (x1 + x2) * 0.5, (y1 + y2) * 0.5, max(h1, h2), min(c1, c2)))
-                                elif re.match(r'^(?:0?\d{1,3})$', up1) and up2 == 'S' and stacked and not same_line:
-                                    s_lbl = f"S0{up1}" if len(up1) == 1 else f"S{up1}"
-                                    merged_extra.append((s_lbl, (x1 + x2) * 0.5, (y1 + y2) * 0.5, max(h1, h2), min(c1, c2)))
-                        corridor_hits.extend(merged_extra)
-                    found.extend(corridor_hits)
-                return hid, found
+                # Merge adjacent or stacked space-separated head tokens (e.g. SO+3->S03, S+04->S04, 101+ID, S1+0->S10, 201+ID02)
+                if len(corridor_hits) >= 2:
+                    by_x = sorted(corridor_hits, key=lambda h: h[1])
+                    merged_extra = []
+                    for ai in range(len(by_x)):
+                        t1, x1, y1, h1, c1 = by_x[ai]
+                        up1 = t1.upper()
+                        for aj in range(ai + 1, len(by_x)):
+                            t2, x2, y2, h2, c2 = by_x[aj]
+                            if x2 - x1 > label_char_h * 6.0:
+                                break
+                            up2 = t2.upper()
+                            dy = abs(y2 - y1)
+                            dx = x2 - x1
+                            same_line = dy <= label_char_h * 0.85 and dx >= label_char_h * 0.12
+                            stacked = dy <= label_char_h * 2.4 and dx <= label_char_h * 2.2
+                            if not (same_line or stacked):
+                                continue
+                            if re.match(r'^(?:S|D|ID)?\d{1,3}$', up1) and up2 in ('ID', 'D') and same_line:
+                                suf = 'ID' if up2 == 'ID' else 'D'
+                                merged_extra.append((f"{up1} {suf}" if suf == 'ID' else f"{up1}{suf}", (x1 + x2) * 0.5, (y1 + y2) * 0.5, max(h1, h2), min(c1, c2)))
+                            elif re.match(r'^S\d$', up1) and up2 in ('0', 'O') and same_line:
+                                merged_extra.append((f"{up1}0", (x1 + x2) * 0.5, (y1 + y2) * 0.5, max(h1, h2), min(c1, c2)))
+                            elif re.match(r'^\d{2,3}$', up1) and re.match(r'^(?:ID|D|S)\d{1,3}$', up2) and same_line:
+                                merged_extra.append((f"{up1}/{up2}", (x1 + x2) * 0.5, (y1 + y2) * 0.5, max(h1, h2), min(c1, c2)))
+                            elif re.match(r'^S[O0Q]$', up1) and re.match(r'^(?:0?[1-9]|\d{2,3})$', up2):
+                                d_clean = up2.lstrip('0') or '0'
+                                s_lbl = f"S0{d_clean}" if len(d_clean) == 1 else f"S{up2}"
+                                merged_extra.append((s_lbl, (x1 + x2) * 0.5, (y1 + y2) * 0.5, max(h1, h2), min(c1, c2)))
+                            elif re.match(r'^(?:0?[1-9]|\d{2,3})$', up1) and re.match(r'^S[O0Q]$', up2) and not same_line:
+                                d_clean = up1.lstrip('0') or '0'
+                                s_lbl = f"S0{d_clean}" if len(d_clean) == 1 else f"S{up1}"
+                                merged_extra.append((s_lbl, (x1 + x2) * 0.5, (y1 + y2) * 0.5, max(h1, h2), min(c1, c2)))
+                            elif up1 == 'S' and re.match(r'^(?:0?\d{1,3})$', up2):
+                                s_lbl = f"S0{up2}" if len(up2) == 1 else f"S{up2}"
+                                merged_extra.append((s_lbl, (x1 + x2) * 0.5, (y1 + y2) * 0.5, max(h1, h2), min(c1, c2)))
+                            elif re.match(r'^(?:0?\d{1,3})$', up1) and up2 == 'S' and stacked and not same_line:
+                                s_lbl = f"S0{up1}" if len(up1) == 1 else f"S{up1}"
+                                merged_extra.append((s_lbl, (x1 + x2) * 0.5, (y1 + y2) * 0.5, max(h1, h2), min(c1, c2)))
+                    corridor_hits.extend(merged_extra)
+                return hid, corridor_hits
 
-            with ThreadPoolExecutor(max_workers=4) as ex:
-                for hid, hits in ex.map(exec_head_job, head_jobs):
+            if _rapid_ocr is not None:
+                for hjob in head_jobs:
+                    hid, hits = exec_head_job(hjob)
                     if hits:
                         head_labels[hid] = [
                             {"text": t, "x": round(x, 2), "y": round(y, 2), "confidence": round(cf, 1)}
                             for t, x, y, _, cf in hits
                         ]
                         raw_annotations.extend(hits)
+            else:
+                with ThreadPoolExecutor(max_workers=4) as ex:
+                    for hid, hits in ex.map(exec_head_job, head_jobs):
+                        if hits:
+                            head_labels[hid] = [
+                                {"text": t, "x": round(x, 2), "y": round(y, 2), "confidence": round(cf, 1)}
+                                for t, x, y, _, cf in hits
+                            ]
+                            raw_annotations.extend(hits)
 
     deduped = []
     if raw_annotations:

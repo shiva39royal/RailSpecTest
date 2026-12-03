@@ -70,7 +70,13 @@ function deriveDynamicAspectPairs(
   isTurnoutRoute = false
 ): Array<{ aspectEntry: string; aspectExit: string; ma: string; osSpeed: string }> {
   const entrySet = new Set(entry.aspects.length > 0 ? entry.aspects : ['Green', 'Yellow', 'Red']);
-  const exitSet = new Set(exit && exit.aspects.length > 0 ? exit.aspects : ['Green', 'Double Yellow', 'Yellow', 'Red']);
+  const exitSet = new Set(
+    exit && exit.aspects.length > 0
+      ? exit.aspects
+      : exit?.isDotted || exit?.signalType.toLowerCase().includes('automatic')
+        ? ['Green', 'Double Yellow', 'Yellow', 'Red']
+        : ['Green', 'Yellow', 'Red']
+  );
   const normalOs = entry.isCallingOn
     ? String(settings.multiTurnoutSpeedKmph || 15)
     : isTurnoutRoute
@@ -78,7 +84,7 @@ function deriveDynamicAspectPairs(
       : 'MPS';
   const isLoopRoute = entry.line.toUpperCase().includes('LOOP') || (exit?.line.toUpperCase().includes('LOOP') ?? false);
 
-  if (entry.isCallingOn || entry.signalType === 'Calling-on') {
+  if (entry.isCallingOn || entry.signalType.toLowerCase().includes('calling')) {
     return [
       {
         aspectEntry: 'Miniature',
@@ -88,6 +94,10 @@ function deriveDynamicAspectPairs(
       },
     ];
   }
+
+  const isDistantEntry = entry.signalType.toLowerCase().includes('distant');
+  const isDivergingHomeRoute =
+    isTurnoutRoute || (entry.signalType.toLowerCase().includes('home') && isLoopRoute);
 
   const pairs: Array<{ aspectEntry: string; aspectExit: string; ma: string; osSpeed: string }> = [];
   const seen = new Set<string>();
@@ -106,7 +116,7 @@ function deriveDynamicAspectPairs(
   const entryHas = (a: string) => entrySet.has(a);
   const exitHas = (a: string) => exitSet.has(a);
 
-  if (entryHas('Green')) {
+  if (entryHas('Green') && !isDivergingHomeRoute) {
     if (exitHas('Green')) addPair('Green', 'Green', normalOs);
     if (exitHas('Double Yellow')) addPair('Green', 'Double Yellow', normalOs);
     if (!exitHas('Green') && !exitHas('Double Yellow')) {
@@ -114,7 +124,7 @@ function deriveDynamicAspectPairs(
     }
   }
 
-  if (entryHas('Double Yellow')) {
+  if (entryHas('Double Yellow') && !isDivergingHomeRoute) {
     if (exitHas('Double Yellow')) addPair('Double Yellow', 'Double Yellow', normalOs);
     if (exitHas('Yellow')) addPair('Double Yellow', 'Yellow', normalOs);
     if (!exitHas('Double Yellow') && !exitHas('Yellow')) {
@@ -125,6 +135,12 @@ function deriveDynamicAspectPairs(
   if (entryHas('Yellow')) {
     if (exit?.isLss) {
       addPair('Yellow', 'Red', isLoopRoute ? '30' : normalOs);
+    } else if (isDivergingHomeRoute) {
+      if (exitHas('Yellow')) addPair('Yellow', 'Yellow', isLoopRoute ? '30' : normalOs);
+      if (exitHas('Red')) addPair('Yellow', 'Red', isLoopRoute ? '30' : normalOs);
+      if (pairs.filter((p) => p.aspectEntry === 'Yellow').length === 0) {
+        addPair('Yellow', exitHas('Red') ? 'Red' : 'Nil', isLoopRoute ? '30' : normalOs);
+      }
     } else {
       if (exitHas('Yellow')) addPair('Yellow', 'Yellow', isLoopRoute ? '30' : normalOs);
       if (exitHas('Red')) addPair('Yellow', 'Red', isLoopRoute ? '30' : normalOs);
@@ -137,7 +153,7 @@ function deriveDynamicAspectPairs(
     }
   }
 
-  if (entryHas('Red')) {
+  if (entryHas('Red') && !isDistantEntry) {
     addPair('Red', 'Nil', '15');
   }
 
@@ -1224,8 +1240,10 @@ export function runStage4RoutingAndTables(
         return false;
       }
       if (entry.isCallingOn && Math.abs(cand.x - entry.x) < 25 * localScale) return false;
-      if (cand.facing !== 'UNKNOWN' && cand.facing !== entry.facing) return false;
+      if (cand.facing !== entry.facing) return false;
       if (!isSameLogicalRail(cand, entry)) return false;
+      // Verify same-rail RFID tag triangle direction agrees with entry->cand vector
+      if (entry.footTag && entry.footTag.facing !== 'UNKNOWN' && entry.footTag.facing !== entry.facing) return false;
       return entry.facing === 'RIGHT' ? cand.x > entry.x + 8 : cand.x < entry.x - 8;
     });
 
@@ -1238,8 +1256,10 @@ export function runStage4RoutingAndTables(
       });
       straightExitX = downstreamCandidates[0].x;
       const exitSiblings = getCoLocatedExitSignals(downstreamCandidates[0]);
-      if (entry.isCallingOn) {
-        const stopExit = exitSiblings.find((ex) => ex.sectionType === 'Station Section') || exitSiblings[0];
+      if (entry.isCallingOn || entry.sectionType === 'Station Section' || entry.signalType === 'Inner Distant') {
+        const stopExit = exitSiblings.find((ex) => ex.compoundRole !== 'distant' && ex.sectionType === 'Station Section')
+          || exitSiblings.find((ex) => ex.compoundRole !== 'distant')
+          || exitSiblings[0];
         if (stopExit) buildRouteBetween(entry, stopExit, false);
       } else {
         for (const exitSig of exitSiblings) {
@@ -1255,7 +1275,7 @@ export function runStage4RoutingAndTables(
         if (cand.id === entry.id || cand.isDotted) continue;
         if (entry.postGroupId && cand.postGroupId && cand.postGroupId === entry.postGroupId) continue;
         if (isSameLogicalRail(entry, cand)) continue;
-        if (cand.facing !== 'UNKNOWN' && cand.facing !== entry.facing) continue;
+        if (cand.facing !== entry.facing) continue;
         const ahead =
           entry.facing === 'RIGHT'
             ? cand.x > entry.x + Math.max(12 * localScale, 8)
@@ -1291,7 +1311,7 @@ export function runStage4RoutingAndTables(
         if (cand.id === entry.id || cand.isDotted || cand.sectionType !== 'Station Section') continue;
         if (entry.postGroupId && cand.postGroupId && cand.postGroupId === entry.postGroupId) continue;
         if (isSameLogicalRail(entry, cand)) continue;
-        if (cand.facing !== 'UNKNOWN' && cand.facing !== entry.facing) continue;
+        if (cand.facing !== entry.facing) continue;
         const ahead =
           entry.facing === 'RIGHT'
             ? cand.x > entry.x + Math.max(15 * localScale, 15)
@@ -1323,6 +1343,58 @@ export function runStage4RoutingAndTables(
           buildRouteBetween(entry, exitSig, true, bridge);
         }
       }
+    }
+  }
+
+  // Refine topological Signal Type & Section Type now that full route & turnout graph is built
+  const routesByEntryId = new Map<string, CorridorRoute[]>();
+  const incomingByExitId = new Map<string, CorridorRoute[]>();
+  for (const r of forwardRoutes) {
+    const eList = routesByEntryId.get(r.entry.id) || [];
+    eList.push(r);
+    routesByEntryId.set(r.entry.id, eList);
+    const xList = incomingByExitId.get(r.exit.id) || [];
+    xList.push(r);
+    incomingByExitId.set(r.exit.id, xList);
+  }
+  for (const s of runningSignals) {
+    if (s.isDotted) continue;
+    if (s.isCallingOn) {
+      s.signalType = 'Calling-on Signal';
+      s.sectionType = 'Station Section';
+      continue;
+    }
+    if (s.isAutomaticMarker) {
+      s.signalType = 'Automatic Signal';
+      s.sectionType = 'Automatic Section';
+      continue;
+    }
+    if (s.signalType === 'Distant' || s.signalType === 'Inner Distant') {
+      s.sectionType = 'Absolute Block';
+      continue;
+    }
+    const outRoutes = routesByEntryId.get(s.id) || [];
+    const inRoutes = incomingByExitId.get(s.id) || [];
+    const exitsToBlock = outRoutes.some((r) => r.exit.sectionType === 'Absolute Block' || r.exit.isDotted);
+    const hasApproachIn = inRoutes.some((r) => r.entry.signalType === 'Distant' || r.entry.signalType === 'Inner Distant');
+    const isLoopLine = s.line.toUpperCase().includes('LOOP') || s.line.toUpperCase().includes('MMTS LINE');
+    const hasDivergingOut = !isLoopLine && (outRoutes.length >= 2 || outRoutes.some((r) => r.isCrossoverOrLoopTurnout));
+
+    if (s.isLss || (exitsToBlock && !hasApproachIn)) {
+      s.signalType = 'Advanced Starter';
+      s.sectionType = 'Absolute Block';
+    } else if (hasApproachIn || s.hasJunctionRouteIndicator || hasDivergingOut) {
+      s.signalType =
+        s.hasJunctionRouteIndicator || hasDivergingOut
+          ? 'Main Home with Junction Route Indicator'
+          : 'Main Home without Junction Route Indicator';
+      s.sectionType = 'Station Section';
+    } else if (isLoopLine) {
+      s.signalType = 'Loopline Starter';
+      s.sectionType = 'Station Section';
+    } else if (outRoutes.length > 0) {
+      s.signalType = 'Mainline Starter';
+      s.sectionType = 'Station Section';
     }
   }
 
