@@ -26,7 +26,7 @@ except ImportError:
 
 try:
     from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
-    _rapid_ocr = RapidOCR()
+    _rapid_ocr = RapidOCR(use_cls=False)
 except Exception:
     _rapid_ocr = None
 
@@ -42,12 +42,12 @@ except ImportError:
 
 
 VALID_SIG_RE = re.compile(
-    r'^(?:(?:S|SH|GS|C|IB|ID|D)[-]?\d{1,4}(?:\([12]\))?[A-D]?|[1-9]\d{3}\([12]\)|[1-9]\d{0,2}(?:\s*ID|D|A|CO)?|(?:S|D|ID)?\d{1,4}\/(?:(?:ID|D|S|C)[0-9]\d{0,3}[A-D]?|\d{1,4}\s*(?:ID|D)|ID))$',
+    r'^(?:(?:S|SH|GS|C|IB|ID|D)[-]?\d+(?:\([12]\))?[A-D]?|[1-9]\d{3,}\([12]\)|[1-9]\d*(?:\s*ID|D|A|CO)?|(?:S|D|ID)?\d+\/(?:(?:ID|D|S|C)\d+[A-D]?|\d+\s*(?:ID|D)|ID))$',
     re.IGNORECASE,
 )
 
-VALID_POINT_RE = re.compile(r'^(?:P[-]?\d{1,3}[AB]?|PT[-]?\d{1,3}[AB]?|\d{1,3}[AB])$', re.IGNORECASE)
-VALID_TC_RE = re.compile(r'^(?:\d{1,3}(?:\/\d{1,3})?[A-C]{0,2}T|C\d{1,2}T|H\d{1,2}[A-C]{0,2}T|\d{2,4}AC)$', re.IGNORECASE)
+VALID_POINT_RE = re.compile(r'^(?:P[-]?\d+[AB]?|PT[-]?\d+[AB]?|\d+[AB])$', re.IGNORECASE)
+VALID_TC_RE = re.compile(r'^(?:\d+(?:\/\d+)?[A-C]{0,2}T|C\d+T|H\d+[A-C]{0,2}T|\d{2,}AC)$', re.IGNORECASE)
 
 
 def normalize_ocr_token(clean: str, allow_points_tcs: bool = False) -> str:
@@ -62,21 +62,17 @@ def normalize_ocr_token(clean: str, allow_points_tcs: bool = False) -> str:
     if not clean:
         return ''
     # Fix leading '1D' -> 'ID' (Inner Distant, e.g. 1D01 -> ID01, 1D206 -> ID206)
-    if re.match(r'^1D[0-9OQ]{1,3}[A-Z]?$', clean):
+    if re.match(r'^1D[0-9OQ]+[A-Z]?$', clean):
         clean = 'ID' + clean[2:]
     # Fix leading '$' -> 'S'
-    if re.match(r'^\$[0-9OQ]{1,4}[A-Z]?$', clean):
+    if re.match(r'^\$[0-9OQ]+[A-Z]?$', clean):
         clean = 'S' + clean[1:]
-    # Fix trailing '1D' after numbers (e.g. 1011D -> 101 ID)
-    m_tr = re.match(r'^([1-9]\d{1,2})1D$', clean)
-    if m_tr:
-        return f'{m_tr.group(1)} ID'
     # Fix trailing '0' after compound '/' (e.g. 52/1020 -> 52/102D)
-    m_sl = re.match(r'^((?:[SD]?\d{1,3}|ID\d{1,3})\/[1-9]\d{1,2})0$', clean)
+    m_sl = re.match(r'^((?:[SD]?\d+|ID\d+)\/[1-9]\d+)0$', clean)
     if m_sl:
         return m_sl.group(1) + 'D'
     # Fix common CAD SHX OCR confusions in signal IDs (e.g. SO3 -> S03, CQO2 -> C02, COQ4 -> C04)
-    m = re.match(r'^(SH|GS|IB|ID|S|C|D|A)[-]?([0-9OQ]{1,4}[A-Z]?)$', clean)
+    m = re.match(r'^(SH|GS|IB|ID|S|C|D|A)[-]?([0-9OQ]+[A-Z]?)$', clean)
     if m:
         prefix, body = m.group(1), m.group(2)
         if re.search(r'[0-9]', body):
@@ -403,23 +399,25 @@ def extract_clean_corridor_hits(img: Image.Image, allow_points_tcs: bool = False
                 if abs(y2 - y1) > 18:
                     continue
                 up2 = t2.strip().upper()
-                if up1 == 'I' and re.match(r'^D\d{1,3}[A-Z]?$', up2):
+                if up1 == 'I' and re.match(r'^D\d+[A-Z]?$', up2):
                     extra_merged.append((f'ID{up2[1:]}', min(c1, c2), (x1 + x2) * 0.5, (y1 + y2) * 0.5))
-                elif re.match(r'^S[O0Q]?$', up1) and re.match(r'^\d{1,3}$', up2):
+                elif re.match(r'^S[O0Q]?$', up1) and re.match(r'^\d+$', up2):
                     d = up2.lstrip('0') or '0'
                     s_tok = f'S0{d}' if (up1 in ('SO', 'S0', 'SQ') and len(d) == 1) else f'S{up2}'
                     extra_merged.append((s_tok, min(c1, c2), (x1 + x2) * 0.5, (y1 + y2) * 0.5))
-                elif re.match(r'^\d{1,3}$', up1) and up2 in ('ID', 'D', 'A', 'CO'):
+                elif re.match(r'^\d+$', up1) and up2 in ('ID', 'D', 'A', 'CO'):
                     sep = ' ' if up2 == 'ID' else ''
                     extra_merged.append((f'{up1}{sep}{up2}', min(c1, c2), (x1 + x2) * 0.5, (y1 + y2) * 0.5))
-                elif re.match(r'^\d{1,3}\/\d{1,3}$', up1) and up2 in ('ID', 'D'):
+                elif re.match(r'^\d+\/\d+$', up1) and up2 in ('ID', 'D'):
                     sep = ' ' if up2 == 'ID' else ''
                     extra_merged.append((f'{up1}{sep}{up2}', min(c1, c2), (x1 + x2) * 0.5, (y1 + y2) * 0.5))
 
     toks = []
     for raw_txt, conf, px, py in (extra_merged + raw_hits):
         for tok in parse_ocr_tokens(raw_txt, allow_points_tcs):
-            if re.match(r'^(?:C\d|\d{1,3}A|D\d[A-Z]?)$', tok, re.IGNORECASE) and conf < 45:
+            if re.match(r'^\d+A$', tok, re.IGNORECASE) and conf < 32:
+                continue
+            if re.match(r'^(?:C\d|D\d[A-Z]?)$', tok, re.IGNORECASE) and conf < 45:
                 continue
             toks.append((tok, conf, px, py))
     return toks

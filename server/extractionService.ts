@@ -454,7 +454,7 @@ export async function runDynamicExtraction(
       const tmpIn = path.join(os.tmpdir(), `dwg_ocr_in_${Date.now()}.ndjson`);
       const tmpOut = path.join(os.tmpdir(), `dwg_ocr_out_${Date.now()}.json`);
       try {
-        const reviewCandidates = (detResult.reviewCandidates || []).slice(0, 60).map((rc) => ({
+        const reviewCandidates = (detResult.reviewCandidates || []).map((rc) => ({
           id: rc.id,
           x: rc.x,
           y: rc.y,
@@ -481,7 +481,8 @@ export async function runDynamicExtraction(
         }
 
         const pythonBin = resolvePythonBinary();
-        await execFileAsync(pythonBin, [dwgOcrScript, tmpIn, tmpOut], { timeout: 240000 });
+        const dwgOcrTimeoutMs = Math.max(360000, Math.min(900000, 240000 + reviewCandidates.length * 2000));
+        await execFileAsync(pythonBin, [dwgOcrScript, tmpIn, tmpOut], { timeout: dwgOcrTimeoutMs });
         if (fs.existsSync(tmpOut)) {
           const ocrData: {
             annotations?: Array<{ id?: string; text: string; x: number; y: number; height?: number; confidence?: number }>;
@@ -581,7 +582,7 @@ export async function runDynamicExtraction(
             }
           }
         }
-        if (targets.length >= 90) return;
+        // Allow all candidates in large stations without hard truncation
         if (
           targets.some(
             (ex) =>
@@ -619,7 +620,8 @@ export async function runDynamicExtraction(
             })
           );
           const pythonBin = resolvePythonBinary();
-          await execFileAsync(pythonBin, [scriptPath, tmpIn, tmpOut], { timeout: 120000 });
+          const sigOcrTimeoutMs = Math.max(120000, Math.min(600000, 60000 + targets.length * 2000));
+          await execFileAsync(pythonBin, [scriptPath, tmpIn, tmpOut], { timeout: sigOcrTimeoutMs });
           if (fs.existsSync(tmpOut)) {
             const ocrMap: Record<string, Array<{ text: string; x: number; y: number; confidence?: number }>> = JSON.parse(
               fs.readFileSync(tmpOut, 'utf8')
@@ -638,7 +640,19 @@ export async function runDynamicExtraction(
                     Math.hypot(nt.x - tok.x, nt.y - tok.y) <= (isShuntCrop ? 8 : 4)
                   );
                 });
-                if (dupExisting) continue;
+                const isClippedDigitFrag =
+                  /^\d$/.test(normText) &&
+                  cadData.textAnnotations.some((nt) => {
+                    const nClean = nt.text.trim().toUpperCase();
+                    return (
+                      nClean.length > normText.length &&
+                      /^[A-Z]?\d{2,}[A-D]?$/i.test(nClean) &&
+                      nClean.endsWith(normText) &&
+                      Math.hypot(nt.x - tok.x, nt.y - tok.y) <= 6 &&
+                      ((nt as { confidence?: number }).confidence ?? 99) >= (tok.confidence ?? 0)
+                    );
+                  });
+                if (dupExisting || isClippedDigitFrag) continue;
                 const shuntRc = isShuntCrop
                   ? unlabeledCandidates.find((rc) => rc.id === tid)
                   : undefined;

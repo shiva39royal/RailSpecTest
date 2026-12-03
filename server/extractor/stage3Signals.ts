@@ -260,7 +260,7 @@ export function runStage3Signals(
       !claimedNonSignalTextIds.has(t.id) &&
       !isInNonTrackZone(t.x, t.y) &&
       !isProseNoteText(t.clean) &&
-      /^S[-]?\d{1,2}(?:\/(?:ID|D|C).*)?$/i.test(t.clean)
+      /^S[-]?\d+(?:\/(?:ID|D|C).*)?$/i.test(t.clean)
   ).length;
   const zeroPaddedSCount = allTexts.filter(
     (t) =>
@@ -274,7 +274,7 @@ export function runStage3Signals(
 
   const ensureStationSPrefix = (lbl: string): string => {
     const trimmed = lbl.trim();
-    const m = trimmed.match(/^(0?\d{1,3})$/);
+    const m = trimmed.match(/^(0?\d+)$/);
     if (!m) return lbl;
     const rawNum = m[1];
     const val = Number(rawNum);
@@ -298,8 +298,19 @@ export function runStage3Signals(
     );
   };
 
+  const extractBaseSignalNum = (lbl: string): string | null => {
+    const u = lbl.trim().toUpperCase();
+    const slash = u.match(/\/(?:ID|D|S|C)?(\d+)[A-D]?$/i);
+    if (slash) return slash[1].replace(/^0+/, '') || slash[1];
+    const lead = u.match(/^(?:S[-]?|ID[-]?|D[-]?|GS[-]?|C[-]?)(\d+)[A-D]?$/i);
+    if (lead) return lead[1].replace(/^0+/, '') || lead[1];
+    const trail = u.match(/^(?:S[-]?)?(\d+)\s*(?:ID|D|S|A|B|CO)?$/i);
+    if (trail) return trail[1].replace(/^0+/, '') || trail[1];
+    return null;
+  };
+
   // Pre-merge adjacent slash fraction + ID/D tokens (e.g. "101/1" + "ID" -> "101/1 ID")
-  const rawFractionToks = allTexts.filter((t) => /^\d{1,3}\/\d{1,3}$/.test(t.clean.trim()));
+  const rawFractionToks = allTexts.filter((t) => /^\d+\/\d+$/.test(t.clean.trim()));
   for (let i = 0; i < rawFractionToks.length; i++) {
     const a = rawFractionToks[i];
     const dyTol = Math.max(4, 6 * localScale);
@@ -371,13 +382,17 @@ export function runStage3Signals(
       return null;
     }
 
-    // Drop low-confidence OCR specks for short single-digit / C / A / D tokens
-    if (isOcr && typeof conf === 'number' && conf < 48 && /^(?:C\d|\d{1,3}A?|\d{1,2}|D\d[A-Z]?)$/i.test(clean)) {
-      return null;
+    // Drop low-confidence OCR specks for short single-digit / C / D tokens (keep \d+A when >= 34 for Stage 3E host validation)
+    if (isOcr && typeof conf === 'number') {
+      if (/^\d+A$/i.test(clean)) {
+        if (conf < 34) return null;
+      } else if (conf < 48 && /^(?:C\d|\d{1,2}|D\d[A-Z]?)$/i.test(clean)) {
+        return null;
+      }
     }
 
     // Stacked or spaced S-prefix tokens: "S\n03" -> "S 03" -> "S03", "SO 3" -> "S03", "S01\n3" -> "S01"
-    const stackedMultiSigMatch = clean.match(/^(S[-]?\d{1,4})\s+[1-9]\d?$/i);
+    const stackedMultiSigMatch = clean.match(/^(S[-]?\d+)\s+[1-9]\d?$/i);
     if (stackedMultiSigMatch) {
       return [{ normalizedLabel: stackedMultiSigMatch[1].replace(/-/g, '').toUpperCase(), isCallingOn: false }];
     }
@@ -392,12 +407,12 @@ export function runStage3Signals(
     // 0. Compound slash signal post (e.g. S07/D206, 206/D09, 201/ID02, S09/D01, 52/102D, 101/ID)
     // Split cleanly into TWO distinct co-located signals sharing postGroupId!
     const compoundMatch = clean.match(
-      /^((?:S|D|ID)?\d{1,4}|[1-9]\d{0,2})\/((?:ID|D|S|C)[0-9]\d{0,3}[A-D]?|\d{1,4}\s*(?:ID|D)|ID)$/i
+      /^((?:S|D|ID)?\d+|[1-9]\d*)\/((?:ID|D|S|C)\d+[A-D]?|\d+\s*(?:ID|D)|ID)$/i
     );
     if (compoundMatch) {
       const rawLeft = compoundMatch[1].toUpperCase();
       const rawRight = compoundMatch[2].toUpperCase().replace(/\s+/, ' ');
-      const leftLabel = /^\d{1,3}$/.test(rawLeft) ? ensureStationSPrefix(rawLeft) : rawLeft;
+      const leftLabel = /^\d+$/.test(rawLeft) ? ensureStationSPrefix(rawLeft) : rawLeft;
       const leftDigits = rawLeft.match(/\d+/)?.[0] || rawLeft;
       const rightLabel = rawRight === 'ID' ? `${leftDigits} ID` : rawRight;
       return [
@@ -406,9 +421,9 @@ export function runStage3Signals(
       ];
     }
 
-    // 1. Explicit Signal Prefixes (up to 4 digits for Auto/IBS signals S3329..S8490 when backed by cluster)
+    // 1. Explicit Signal Prefixes (arbitrary digit length for Auto/IBS/Station signals when backed by cluster)
     const explicitMatch = clean.match(
-      /^(S|SH|GS|C|IB|ID|D|SIG|HOME|STARTER)[-]?(\d{1,4})(?:\s+(ID|D|A|B|C|S|CO)|\s+10|(N))?$/i
+      /^(S|SH|GS|C|IB|ID|D|SIG|HOME|STARTER)[-]?(\d+)(?:\s+(ID|D|A|B|C|S|CO)|\s+10|(N))?$/i
     );
     if (explicitMatch) {
       const prefix = explicitMatch[1].toUpperCase();
@@ -445,8 +460,8 @@ export function runStage3Signals(
       return [{ normalizedLabel: norm, isCallingOn: isCo }];
     }
 
-    // 2. Numeric with Signal Suffix: 1D, 1ID, 101 ID, 1011D -> 101 ID, 60A, 1A, 30D (exclude point switches like 24B/2C)
-    const suffixMatch = clean.match(/^(\d{1,3})(?:\s*(ID|D|A|S|CO)|\s+10|1D)$/i);
+    // 2. Numeric with Signal Suffix: 1D, 1ID, 101 ID, 12345D, 123456688A (arbitrary length)
+    const suffixMatch = clean.match(/^(\d+)(?:\s*(ID|D|A|S|CO)|\s+10|1D)$/i);
     if (suffixMatch) {
       const num = suffixMatch[1];
       let suffix = suffixMatch[2] ? suffixMatch[2].toUpperCase() : 'ID';
@@ -457,8 +472,11 @@ export function runStage3Signals(
         }
         suffix = '';
       }
-      if (isOcr && (suffix === 'A' || suffix === 'CO') && Number(num) > 199) {
-        return null;
+      if (isOcr && suffix === 'ID' && /^\d{2,}\s+ID$/i.test(clean)) {
+        const hasMergedDistant = textGrid
+          .queryRadius(x, y, Math.max(18 * localScale, medianLampR * 8))
+          .some((other) => other.id !== selfId && other.clean.trim().toUpperCase() === `${num}1D`);
+        if (hasMergedDistant) return null;
       }
       const norm = suffix
         ? `${num}${suffix === 'ID' ? ' ID' : suffix}`
@@ -830,7 +848,7 @@ export function runStage3Signals(
         rfidGrid.queryRadius(cx, cy, Math.max(12 * localScale, avgR * 4.5)).length > 0) ||
         textGrid
           .queryRadius(cx, cy, Math.max(20 * localScale, avgR * 4.5))
-          .some((t) => /^\d{2,4}(?:\([12]\))?AC$/i.test(t.clean.trim())))
+          .some((t) => /^\d{2,}(?:\([12]\))?AC$/i.test(t.clean.trim())))
     ) {
       continue;
     }
@@ -886,7 +904,7 @@ export function runStage3Signals(
       );
     const nearbyCoBases = new Set(
       nearbyRaw
-        .map((t) => t.clean.trim().toUpperCase().match(/^(\d{1,3})(?:A|CO)$/i)?.[1])
+        .map((t) => t.clean.trim().toUpperCase().match(/^(\d+)(?:A|CO)$/i)?.[1])
         .filter((v): v is string => Boolean(v))
     );
     const nearby = nearbyRaw.sort((a, b) => {
@@ -906,34 +924,32 @@ export function runStage3Signals(
       if (usedSignalTexts.has(t.id)) continue;
       const specs = tryParseSignalTokens(t, true);
       if (!specs || specs.length === 0) continue;
-      if (specs.length === 1 && specs[0].isCallingOn && !callingOnMatch) {
-        callingOnMatch = { token: t, norm: specs[0].normalizedLabel };
-      } else if (!primaryMatch) {
-        // Recover OCR-split 'I' + 'D01' -> 'ID01' when adjacent on the same text baseline
-        let effectiveSpecs = specs;
-        if (specs.length === 1 && /^D\d{1,3}[A-Z]?$/i.test(specs[0].normalizedLabel)) {
-          const adjI = nearby.find(
-            (nt) =>
-              nt.id !== t.id &&
-              !usedSignalTexts.has(nt.id) &&
-              /^[I1]$/i.test(nt.clean.trim()) &&
-              Math.abs(nt.y - t.y) <= Math.max(4 * localScale, 3.0) &&
-              t.x - nt.x > 0 &&
-              t.x - nt.x <= Math.max(14 * localScale, 12.0)
-          );
-          if (adjI) {
-            effectiveSpecs = [{ normalizedLabel: `ID${specs[0].normalizedLabel.slice(1)}`, isCallingOn: false }];
-          }
+      if (specs.length === 1 && specs[0].isCallingOn) continue;
+      // Recover OCR-split 'I' + 'D01' -> 'ID01' when adjacent on the same text baseline
+      let effectiveSpecs = specs;
+      if (specs.length === 1 && /^D\d+[A-Z]?$/i.test(specs[0].normalizedLabel)) {
+        const adjI = nearby.find(
+          (nt) =>
+            nt.id !== t.id &&
+            !usedSignalTexts.has(nt.id) &&
+            /^[I1]$/i.test(nt.clean.trim()) &&
+            Math.abs(nt.y - t.y) <= Math.max(4 * localScale, 3.0) &&
+            t.x - nt.x > 0 &&
+            t.x - nt.x <= Math.max(14 * localScale, 12.0)
+        );
+        if (adjI) {
+          effectiveSpecs = [{ normalizedLabel: `ID${specs[0].normalizedLabel.slice(1)}`, isCallingOn: false }];
         }
-        const notDottedBlock = !/doted/i.test(blockSource || '');
-        const distantFromHead = Math.hypot(t.x - cx, t.y - cy) > Math.max(25 * localScale, medianLampR * 8);
-        const allAlreadyClaimed =
-          notDottedBlock &&
-          distantFromHead &&
-          effectiveSpecs.every((sp) => claimedMainLabels.has(sp.normalizedLabel.toUpperCase()));
-        if (!allAlreadyClaimed) {
-          primaryMatch = { token: t, specs: effectiveSpecs };
-        }
+      }
+      const notDottedBlock = !/doted/i.test(blockSource || '');
+      const distantFromHead = Math.hypot(t.x - cx, t.y - cy) > Math.max(25 * localScale, medianLampR * 8);
+      const allAlreadyClaimed =
+        notDottedBlock &&
+        distantFromHead &&
+        effectiveSpecs.every((sp) => claimedMainLabels.has(sp.normalizedLabel.toUpperCase()));
+      if (!allAlreadyClaimed) {
+        primaryMatch = { token: t, specs: effectiveSpecs };
+        break;
       }
     }
 
@@ -947,7 +963,7 @@ export function runStage3Signals(
           !usedSignalTexts.has(t.id) &&
           !/T$/i.test(t.clean) &&
           !/^\d{1,2}$/.test(t.clean) &&
-          /^(?:SH\s*\d+[A-D]?|(?:S|D|ID)?\d{1,4}\/(?:ID|D|S|C)[0-9]\d{0,3}[A-D]?|S[-]?\d{1,4}(?:\s*(?:ID|D|[A-C]|CO))?)$/i.test(
+          /^(?:SH\s*\d+[A-D]?|(?:S|D|ID)?\d+\/(?:ID|D|S|C)\d+[A-D]?|S[-]?\d+(?:\s*(?:ID|D|[A-C]|CO))?)$/i.test(
             t.clean
           )
       );
@@ -961,15 +977,24 @@ export function runStage3Signals(
             specs: [{ normalizedLabel: specialLabel.clean.toUpperCase(), isCallingOn: false }],
           };
         }
-      } else if (callingOnMatch && (footTag || hostRail || grp.length >= 3)) {
-        const coBaseNum = callingOnMatch.norm.replace(/^S/i, '').match(/^(\d{1,3})(?:A|CO)$/i)?.[1];
-        if (coBaseNum) {
-          const parentLbl = ensureStationSPrefix(coBaseNum);
-          if (!claimedMainLabels.has(parentLbl.toUpperCase())) {
-            primaryMatch = {
-              token: callingOnMatch.token,
-              specs: [{ normalizedLabel: parentLbl, isCallingOn: false, compoundRole: 'stop' }],
-            };
+      } else {
+        const fallbackCoTok = nearby.find((t) => {
+          if (usedSignalTexts.has(t.id)) return false;
+          const sp = tryParseSignalTokens(t, true);
+          return Boolean(sp && sp.length === 1 && sp[0].isCallingOn && Math.abs(t.y - cy) <= Math.max(medianLampR * 5.2, gY * 0.48));
+        });
+        const fallbackCoNorm = fallbackCoTok ? tryParseSignalTokens(fallbackCoTok, true)?.[0]?.normalizedLabel : undefined;
+        if (fallbackCoTok && fallbackCoNorm && (footTag || hostRail || grp.length >= 3)) {
+          const coBaseNum = fallbackCoNorm.replace(/^S/i, '').match(/^(\d{1,3})(?:A|CO)$/i)?.[1];
+          if (coBaseNum) {
+            const parentLbl = ensureStationSPrefix(coBaseNum);
+            if (!claimedMainLabels.has(parentLbl.toUpperCase())) {
+              callingOnMatch = { token: fallbackCoTok, norm: fallbackCoNorm };
+              primaryMatch = {
+                token: fallbackCoTok,
+                specs: [{ normalizedLabel: parentLbl, isCallingOn: false, compoundRole: 'stop' }],
+              };
+            }
           }
         }
       }
@@ -995,6 +1020,23 @@ export function runStage3Signals(
     }
 
     if (!primaryMatch) continue;
+    // Match Calling-on token ONLY if on the same vertical track band and numeric base-compatible with primaryMatch
+    if (!callingOnMatch && !isDottedHead) {
+      const hostBase = extractBaseSignalNum(primaryMatch.specs[0].normalizedLabel);
+      const coYLimit = Math.max(medianLampR * 5.5, gY * 0.48);
+      for (const t of nearby) {
+        if (usedSignalTexts.has(t.id)) continue;
+        if (Math.abs(t.y - cy) > coYLimit) continue;
+        const specs = tryParseSignalTokens(t, true);
+        if (!specs || specs.length !== 1 || !specs[0].isCallingOn) continue;
+        const coNorm = specs[0].normalizedLabel;
+        const coBase = extractBaseSignalNum(coNorm);
+        const ocrTruncatedMatch = Boolean(hostBase && coBase && (hostBase === coBase || hostBase === `5${coBase}`));
+        if (hostBase && coBase && !ocrTruncatedMatch) continue;
+        callingOnMatch = { token: t, norm: coNorm };
+        break;
+      }
+    }
     const firstSpec = primaryMatch.specs[0];
     if (grp.length === 1 && /^SH[-]?\d+/i.test(firstSpec.normalizedLabel)) continue;
 
@@ -1190,6 +1232,40 @@ export function runStage3Signals(
               confidence: 0.88,
             });
           }
+        } else if (!claimedMainLabels.has(`${stopBaseNum}A`)) {
+          // If a main stop signal has smaller companion Calling-on lamp circles on its arm but no text hit yet, queue a targeted arm OCR crop
+          const armLamps = [
+            ...smallCoLamps.map((g) => ({ x: g.x, y: g.y, r: g.r })),
+            ...detectedCircles.filter(
+              (c) =>
+                c.r >= medianLampR * 0.46 &&
+                c.r <= medianLampR * 0.78 &&
+                Math.abs(c.y - cy) <= medianLampR * 2.2 &&
+                Math.abs(c.x - cx) >= medianLampR * 1.6 &&
+                Math.abs(c.x - cx) <= medianLampR * 12 &&
+                !quarterDomes.some((qd) => c.x >= qd.minX - 1 && c.x <= qd.maxX + 1 && c.y >= qd.minY - 1 && c.y <= qd.maxY + 1)
+            ),
+          ];
+          if (armLamps.length >= 1) {
+            const armX = armLamps.reduce((a, b) => a + b.x, 0) / armLamps.length;
+            const armY = armLamps.reduce((a, b) => a + b.y, 0) / armLamps.length;
+            const coDup =
+              reviewCandidates.some((rc) => Math.hypot(rc.x - armX, rc.y - armY) <= Math.max(5 * medianLampR, 8 * localScale)) ||
+              signals.some((sg) => sg.isCallingOn && Math.hypot(sg.x - armX, sg.y - armY) <= Math.max(8 * medianLampR, 12 * localScale));
+            if (!coDup && reviewCandidates.filter((rc) => rc.id.startsWith('rev_co_')).length < 16) {
+              reviewCandidates.push({
+                id: `rev_co_${reviewCandidates.length + 1}`,
+                x: armX,
+                y: armY,
+                minX: Math.min(armX - medianLampR * 2, ...armLamps.map((a) => a.x - a.r)),
+                maxX: Math.max(armX + medianLampR * 2, ...armLamps.map((a) => a.x + a.r)),
+                minY: Math.min(armY - medianLampR * 2, ...armLamps.map((a) => a.y - a.r)),
+                maxY: Math.max(armY + medianLampR * 2, ...armLamps.map((a) => a.y + a.r)),
+                isShunt: false,
+                reasonCodes: ['MISSING_CALLING_ON_LABEL'],
+              });
+            }
+          }
         }
       }
     }
@@ -1228,8 +1304,26 @@ export function runStage3Signals(
       const gcy = grp.reduce((a, g) => a + g.y, 0) / grp.length;
       return Math.hypot(gcx - t.x, gcy - t.y) <= Math.max(16 * localScale, medianLampR * 10);
     });
-    // Hard Shunt Halo Lock: never promote bare/OCR text near a Quarter-Dome/Shunt into Home/Starter unless a 2+ lamp main cluster exists
-    if (nearShuntSignalOrDome && !hasMainClusterHere && specs.every((sp) => !sp.normalizedLabel.startsWith('SH'))) {
+    const isAllCallingOn = specs.every((sp) => sp.isCallingOn);
+    const coFallbackBase = isAllCallingOn ? extractBaseSignalNum(specs[0].normalizedLabel) : null;
+    const hostNearCallingOn = isAllCallingOn
+      ? signals.find(
+          (s) =>
+            !s.isCallingOn &&
+            !s.isShunt &&
+            Math.abs(s.y - t.y) <= Math.max(medianLampR * 6.5, fbGapY * 0.5) &&
+            Math.hypot(s.x - t.x, s.y - t.y) <= Math.max(24 * localScale, medianLampR * 18) &&
+            (!coFallbackBase || extractBaseSignalNum(s.label) === coFallbackBase)
+        )
+      : undefined;
+
+    // Hard Shunt Halo Lock: never promote bare/OCR text near a Quarter-Dome/Shunt into Home/Starter unless a 2+ lamp main cluster exists (still allow Calling-on backed by its host signal)
+    if (
+      nearShuntSignalOrDome &&
+      !hasMainClusterHere &&
+      !hostNearCallingOn &&
+      specs.every((sp) => !sp.normalizedLabel.startsWith('SH'))
+    ) {
       continue;
     }
 
@@ -1242,9 +1336,9 @@ export function runStage3Signals(
     const hasSRfidEvidence = rfidGrid
       .queryRadius(t.x, t.y, Math.max(26 * localScale, medianLampR * 14))
       .some((rt) => rt.roleCode === 'S' && Math.abs(rt.y - t.y) <= fbGapY * 0.55);
-    const hasNearbyChamberOrTag = !nearbyPostOccupied && (hasCircleEvidence || hasSRfidEvidence);
+    const hasNearbyChamberOrTag = Boolean(hostNearCallingOn) || (!nearbyPostOccupied && (hasCircleEvidence || hasSRfidEvidence));
     if (isOcrSource && chamberTotal > 0 && !hasNearbyChamberOrTag) continue;
-    if (!isOcrSource && specs.every((sp) => sp.isCallingOn) && chamberTotal > 0 && !hasNearbyChamberOrTag) continue;
+    if (!isOcrSource && isAllCallingOn && chamberTotal > 0 && !hasNearbyChamberOrTag) continue;
 
     const isDotted = Boolean((t.blockSource || '').toLowerCase().includes('doted'));
     const fbPostGroupId = `post_${postSeq++}`;
@@ -1461,17 +1555,6 @@ export function runStage3Signals(
     }
   }
 
-  const extractBaseSignalNum = (lbl: string): string | null => {
-    const u = lbl.trim().toUpperCase();
-    const slash = u.match(/\/(?:ID|D|S|C)?(\d{1,4})[A-D]?$/i);
-    if (slash) return slash[1].replace(/^0+/, '') || slash[1];
-    const lead = u.match(/^(?:S[-]?|ID[-]?|D[-]?|GS[-]?)(\d{1,4})/i);
-    if (lead) return lead[1].replace(/^0+/, '') || lead[1];
-    const trail = u.match(/^(\d{1,4})\s*(?:ID|D|S)?$/i);
-    if (trail) return trail[1].replace(/^0+/, '') || trail[1];
-    return null;
-  };
-
   const sameTrack = (a: DetectedSignal, b: DetectedSignal): boolean => {
     if (a.hostRailId && b.hostRailId) {
       if (a.hostRailId === b.hostRailId) return true;
@@ -1667,26 +1750,43 @@ export function runStage3Signals(
     }
   }
 
-  // Sync Calling-on signals (e.g. 60A on S60 post) onto their host post Main signal's rail, facing, and foot tag
+  // Sync Calling-on signals (e.g. 60A on S60 post) onto their matched host Main signal's postGroupId, rail, facing, and foot tag
   for (const s of signals) {
     if (!s.isCallingOn) continue;
     const coBase = extractBaseSignalNum(s.label);
     const hostMain = signals
-      .filter(
-        (m) =>
-          !m.isShunt &&
-          !m.isCallingOn &&
-          Math.abs(m.y - s.y) <= Math.max(medianLampR * 6.5, 22 * localScale) &&
-          Math.abs(m.x - s.x) <= Math.max(medianLampR * 18, 70 * localScale) &&
-          (!coBase || extractBaseSignalNum(m.label) === coBase)
-      )
-      .sort((a, b) => Math.hypot(a.x - s.x, a.y - s.y) - Math.hypot(b.x - s.x, b.y - s.y))[0];
+      .filter((m) => {
+        if (m.isShunt || m.isCallingOn) return false;
+        if (Math.abs(m.y - s.y) > Math.max(medianLampR * 8, 24 * localScale)) return false;
+        if (Math.abs(m.x - s.x) > Math.max(medianLampR * 22, 85 * localScale)) return false;
+        if (coBase) {
+          const mBase = extractBaseSignalNum(m.label);
+          if (mBase && mBase !== coBase) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const sameRailA = s.hostRailId && a.hostRailId === s.hostRailId ? 0 : 12 * localScale;
+        const sameRailB = s.hostRailId && b.hostRailId === s.hostRailId ? 0 : 12 * localScale;
+        return (
+          Math.hypot(a.x - s.x, (a.y - s.y) * 2.0) + sameRailA -
+          (Math.hypot(b.x - s.x, (b.y - s.y) * 2.0) + sameRailB)
+        );
+      })[0];
     if (hostMain) {
+      for (const other of signals) {
+        if (other.id !== hostMain.id && other.callingOnLabel?.toUpperCase() === s.label.toUpperCase()) {
+          other.callingOnLabel = undefined;
+        }
+      }
+      if (hostMain.postGroupId) s.postGroupId = hostMain.postGroupId;
+      hostMain.callingOnLabel = s.label;
       s.hostRailId = hostMain.hostRailId;
       s.line = hostMain.line;
       if (hostMain.facing !== 'UNKNOWN') {
         s.facing = hostMain.facing;
         s.directionLabel = hostMain.directionLabel;
+        s.postFacing = hostMain.postFacing;
       }
       if (hostMain.footTag) s.footTag = hostMain.footTag;
     }

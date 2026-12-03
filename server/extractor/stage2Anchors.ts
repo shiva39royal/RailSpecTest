@@ -125,7 +125,7 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
       if (!bestT) continue;
       const hasExplicitNearTri = textGrid
         .queryRadius(bestT.cx, bestT.cy, Math.max(30 * localScale, tagGapY * 0.48))
-        .some((cand) => cand.id !== t.id && /^R[-\s]?\d{2,4}/i.test(cand.clean));
+        .some((cand) => cand.id !== t.id && /^R[-\s]?\d{2,}/i.test(cand.clean));
       if (hasExplicitNearTri) continue;
       preMatchedTri = bestT;
       rawTag = `R-${t.clean.toUpperCase()}`;
@@ -361,7 +361,7 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
 
     // 1. TIN: N-46, (N-46), N-205, TIN-12, or parenthesized (53)
     const tinMatch = c.match(/^\(?((?:TIN|N)[-\s]?\d+[A-Z0-9]*)\)?$/i);
-    const parenTinMatch = !tinMatch ? c.match(/^\((\d{1,3}[A-Z]?)\)$/i) : null;
+    const parenTinMatch = !tinMatch ? c.match(/^\((\d+[A-Z]?)\)$/i) : null;
     if (
       (tinMatch || (parenTinMatch && !isNearTurnoutJunction(t.x, t.y, 20 * scaleFactor))) &&
       !/^NOMINAL/i.test(c) &&
@@ -459,8 +459,8 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
 
     // 6. Turnout Points (explicit OR paired/junction bare numbers, never stealing multi-lamp/S-tag/<num>A signals)
     const isExplicitPoint =
-      /^(?:P-[A-Z0-9]{1,4}|PT[-\s]?\d{1,3}[A-Z0-9]*|P\d{1,3}[A-Z]?|IN[-\s]?\d{1,3}[A-Z0-9]*)$/i.test(c) ||
-      /^\d{1,3}[A-Z]?\s*(?:A|B)?\s*PT$/i.test(c);
+      /^(?:P-[A-Z0-9]+|PT[-\s]?\d+[A-Z0-9]*|P\d+[A-Z]?|IN[-\s]?\d+[A-Z0-9]*)$/i.test(c) ||
+      /^\d+[A-Z]?\s*(?:A|B)?\s*PT$/i.test(c);
     const hasMultiLampOrStrongSignalNear =
       signalClusters.some((grp) => {
         const cx = grp.reduce((acc, g) => acc + g.x, 0) / grp.length;
@@ -479,7 +479,7 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
       hasMultiLampOrStrongSignalNear ||
       circleAspects.some((ca) => Math.hypot(ca.x - t.x, ca.y - t.y) <= Math.max(16 * localScale, 12)) ||
       detectedCircles.some((dc) => Math.hypot(dc.x - t.x, dc.y - t.y) <= Math.max(16 * localScale, 12));
-    const matchesNearbyRfidNum = /^\d{1,4}$/i.test(c) && rfidGrid.queryRadius(t.x, t.y, Math.max(24 * localScale, 20)).some(
+    const matchesNearbyRfidNum = /^\d+$/i.test(c) && rfidGrid.queryRadius(t.x, t.y, Math.max(24 * localScale, 20)).some(
       (rt) => rt.label.replace(/^R-/i, '').replace(/-F$/i, '').toUpperCase() === c.toUpperCase()
     );
     const isPairedSwitchNum = isPairedSwitchLabel(c, t.x, t.y, t.id);
@@ -491,7 +491,7 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
       !isSigOcrNonAnchor &&
       !matchesNearbyRfidNum &&
       !isLargeUnpaired &&
-      /^\d{1,3}[A-D]?$/i.test(c) &&
+      /^\d+[A-D]?$/i.test(c) &&
       !/(?:M|KM)$/i.test(c) &&
       !hasMultiLampOrStrongSignalNear &&
       !nearAnyCircle &&

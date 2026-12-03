@@ -539,6 +539,7 @@ export function runStage4RoutingAndTables(
     inRouteLc?: SimpleItem;
     inRouteFm?: SimpleItem;
     isCrossoverOrLoopTurnout: boolean;
+    bridge?: TurnoutBridge;
   }
 
   const forwardRoutes: CorridorRoute[] = [];
@@ -809,13 +810,14 @@ export function runStage4RoutingAndTables(
 
     let resolvedTrackCircuits: string[] = [];
     if (entry.isCallingOn) {
+      const facingDir = entry.facing === 'LEFT' ? -1 : entry.facing === 'RIGHT' ? 1 : (Lx >= 0 ? 1 : -1);
       const approachTcs = trackCircuits
         .filter((tc) => {
           if (tc.subType === 'Axle Counter Detection Point (DP)') return false;
           const vx = tc.x - entry.x;
           const vy = tc.y - entry.y;
-          const distAlong = vx * Lx + vy * Ly;
-          const perpDist = Math.abs(-Ly * vx + Lx * vy);
+          const distAlong = vx * facingDir;
+          const perpDist = Math.abs(vy);
           return distAlong <= 20 * scaleFactor && distAlong >= -120 * scaleFactor && perpDist <= straightPerpLimit * 1.25;
         })
         .sort((a, b) => Math.hypot(a.x - entry.x, a.y - entry.y) - Math.hypot(b.x - entry.x, b.y - entry.y));
@@ -947,6 +949,7 @@ export function runStage4RoutingAndTables(
       inRouteLc,
       inRouteFm,
       isCrossoverOrLoopTurnout,
+      bridge,
     });
   };
 
@@ -1239,13 +1242,25 @@ export function runStage4RoutingAndTables(
       if (entry.isCallingOn && entry.footTag && cand.footTag && cand.footTag.id === entry.footTag.id) {
         return false;
       }
-      if (entry.isCallingOn && Math.abs(cand.x - entry.x) < 25 * localScale) return false;
+      if (entry.isCallingOn && Math.abs(cand.x - entry.x) < 8 * localScale) return false;
       if (cand.facing !== entry.facing) return false;
       if (!isSameLogicalRail(cand, entry)) return false;
       // Verify same-rail RFID tag triangle direction agrees with entry->cand vector
       if (entry.footTag && entry.footTag.facing !== 'UNKNOWN' && entry.footTag.facing !== entry.facing) return false;
       return entry.facing === 'RIGHT' ? cand.x > entry.x + 8 : cand.x < entry.x - 8;
     });
+
+    const selectExitSignals = (cand: DetectedSignal): DetectedSignal[] => {
+      const exitSiblings = getCoLocatedExitSignals(cand);
+      if (entry.isCallingOn || entry.sectionType === 'Station Section' || entry.signalType === 'Inner Distant') {
+        const stopExit =
+          exitSiblings.find((ex) => ex.compoundRole !== 'distant' && ex.sectionType === 'Station Section') ||
+          exitSiblings.find((ex) => ex.compoundRole !== 'distant') ||
+          exitSiblings[0];
+        return stopExit ? [stopExit] : [];
+      }
+      return exitSiblings;
+    };
 
     let straightExitX: number | undefined;
     if (downstreamCandidates.length > 0) {
@@ -1255,18 +1270,10 @@ export function runStage4RoutingAndTables(
         return Math.abs(a.x - entry.x) + linePenaltyA - (Math.abs(b.x - entry.x) + linePenaltyB);
       });
       straightExitX = downstreamCandidates[0].x;
-      const exitSiblings = getCoLocatedExitSignals(downstreamCandidates[0]);
-      if (entry.isCallingOn || entry.sectionType === 'Station Section' || entry.signalType === 'Inner Distant') {
-        const stopExit = exitSiblings.find((ex) => ex.compoundRole !== 'distant' && ex.sectionType === 'Station Section')
-          || exitSiblings.find((ex) => ex.compoundRole !== 'distant')
-          || exitSiblings[0];
-        if (stopExit) buildRouteBetween(entry, stopExit, false);
-      } else {
-        for (const exitSig of exitSiblings) {
-          buildRouteBetween(entry, exitSig, false);
-        }
+      for (const exitSig of selectExitSignals(downstreamCandidates[0])) {
+        buildRouteBetween(entry, exitSig, false);
       }
-    } else if (!entry.isCallingOn && (entry.sectionType === 'Station Section' || entry.line.includes('LOOP'))) {
+    } else if (entry.sectionType === 'Station Section' || entry.line.includes('LOOP')) {
       // Converging route off a finite loop / siding / stub rail onto an adjacent continuing rail via turnout bridge
       const railA = entry.hostRailId ? railById.get(entry.hostRailId) : undefined;
       const isLoopEntry = entry.line.includes('LOOP') || entry.line.includes('SIDING');
@@ -1298,13 +1305,13 @@ export function runStage4RoutingAndTables(
             Math.hypot(a.cand.x - entry.x, a.cand.y - entry.y) -
             Math.hypot(b.cand.x - entry.x, b.cand.y - entry.y)
         );
-        for (const exitSig of getCoLocatedExitSignals(convergingPairs[0].cand)) {
+        for (const exitSig of selectExitSignals(convergingPairs[0].cand)) {
           buildRouteBetween(entry, exitSig, true, convergingPairs[0].bridge);
         }
       }
     }
 
-    if (!entry.isCallingOn && entry.sectionType === 'Station Section') {
+    if (entry.sectionType === 'Station Section') {
       // Diverging / crossover routes across connected rails via Turnout / Point bridge (nearest post per target rail)
       const bestByTargetRail = new Map<string, { cand: DetectedSignal; bridge: TurnoutBridge; distX: number }>();
       for (const cand of nonCallingSignals) {
@@ -1339,12 +1346,53 @@ export function runStage4RoutingAndTables(
         }
       }
       for (const { cand, bridge } of bestByTargetRail.values()) {
-        for (const exitSig of getCoLocatedExitSignals(cand)) {
+        for (const exitSig of selectExitSignals(cand)) {
           buildRouteBetween(entry, exitSig, true, bridge);
         }
       }
     }
   }
+
+  // Ensure every Calling-on signal also inherits any Station-Section routes of its matched host Stop signal
+  const hostRouteSnapshots = [...forwardRoutes];
+  for (const coEntry of runningSignals) {
+    if (!coEntry.isCallingOn || coEntry.isDotted) continue;
+    const coBase = extractBaseSignalNum(coEntry.label);
+    const parentStop =
+      (coEntry.postGroupId
+        ? nonCallingSignals.find((p) => p.postGroupId === coEntry.postGroupId && p.sectionType === 'Station Section')
+        : undefined) ||
+      (coBase
+        ? nonCallingSignals.find(
+            (p) =>
+              p.sectionType === 'Station Section' &&
+              p.facing === coEntry.facing &&
+              isSameLogicalRail(p, coEntry) &&
+              extractBaseSignalNum(p.label) === coBase
+          )
+        : undefined);
+    if (!parentStop) continue;
+    const parentRoutes = hostRouteSnapshots.filter((r) => r.entry.id === parentStop.id);
+    for (const pr of parentRoutes) {
+      if (pr.exit.compoundRole === 'distant') {
+        const hasStopSiblingOnExitPost = parentRoutes.some(
+          (other) =>
+            other.exit.id !== pr.exit.id &&
+            other.exit.postGroupId &&
+            other.exit.postGroupId === pr.exit.postGroupId &&
+            other.exit.compoundRole !== 'distant'
+        );
+        if (hasStopSiblingOnExitPost) continue;
+      }
+      buildRouteBetween(coEntry, pr.exit, pr.isCrossoverOrLoopTurnout, pr.bridge);
+    }
+  }
+
+  const entryOrder = new Map<string, number>();
+  runningSignals.forEach((s, idx) => entryOrder.set(s.id, idx));
+  forwardRoutes.sort(
+    (a, b) => (entryOrder.get(a.entry.id) ?? 9999) - (entryOrder.get(b.entry.id) ?? 9999)
+  );
 
   // Refine topological Signal Type & Section Type now that full route & turnout graph is built
   const routesByEntryId = new Map<string, CorridorRoute[]>();

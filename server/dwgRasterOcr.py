@@ -30,7 +30,7 @@ from scipy.spatial import cKDTree  # type: ignore[import-not-found]
 
 try:
     from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
-    _rapid_ocr = RapidOCR()
+    _rapid_ocr = RapidOCR(use_cls=False)
 except Exception:
     _rapid_ocr = None
 
@@ -68,36 +68,32 @@ def clean_dwg_ocr_token(raw: str) -> str:
         for idx_p, p in enumerate(raw_parts):
             if re.match(r'^\$[0-9OQ]{1,4}[A-Z]?$', p):
                 p = 'S' + p[1:]
-            if re.match(r'^1D[0-9OQ]{1,3}[A-Z]?$', p):
+            if re.match(r'^1D[0-9OQ]+[A-Z]?$', p):
                 p = 'ID' + p[2:]
             # Trailing 0 misread for D after slash on compound signal e.g. 52/1020 -> 52/102D
-            if idx_p == 1 and re.match(r'^[1-9]\d{1,2}0$', p) and re.match(r'^(?:[SD]?\d{1,3}|ID\d{1,3})$', raw_parts[0]):
+            if idx_p == 1 and re.match(r'^[1-9]\d+0$', p) and re.match(r'^(?:[SD]?\d+|ID\d+)$', raw_parts[0]):
                 p = p[:-1] + 'D'
-            mp = re.match(r'^(SH|GS|IB|ID|S|C|D)([0-9OQ]{1,4}[A-Z]?)$', p)
+            mp = re.match(r'^(SH|GS|IB|ID|S|C|D)([0-9OQ]+[A-Z]?)$', p)
             if mp and re.search(r'[0-9]', mp.group(2)):
                 p = f"{mp.group(1)}{mp.group(2).replace('O', '0').replace('Q', '0')}"
             parts.append(p)
         return '/'.join(parts)
 
-    if re.match(r'^\$[0-9OQ]{1,4}[A-Z]?$', up):
+    if re.match(r'^\$[0-9OQ]+[A-Z]?$', up):
         up = 'S' + up[1:]
-    if re.match(r'^1D[0-9OQ]{1,3}[A-Z]?$', up):
+    if re.match(r'^1D[0-9OQ]+[A-Z]?$', up):
         up = 'ID' + up[2:]
-    # Trailing '1D' OCR confusion for ' ID' (e.g. 1011D -> 101 ID)
-    m_trail_id = re.match(r'^([1-9]\d{1,2})1D$', up)
-    if m_trail_id:
-        return f"{m_trail_id.group(1)} ID"
 
     # Leading 'S' misread for '5' in track circuits (e.g. S6BT -> 56BT, S9AT -> 59AT)
-    m_stc = re.match(r'^S([0-9OQ]{1,2}[A-C]{0,2}T)$', up)
+    m_stc = re.match(r'^S([0-9OQ]+[A-C]{0,2}T)$', up)
     if m_stc:
         return f"5{m_stc.group(1).replace('O', '0').replace('Q', '0')}"
 
-    m_sig = re.match(r'^(SH|GS|IB|ID|S|C|D|P)([0-9OQ]{1,4}[A-Z]?)$', up)
+    m_sig = re.match(r'^(SH|GS|IB|ID|S|C|D|P)([0-9OQ]+[A-Z]?)$', up)
     if m_sig and re.search(r'[0-9]', m_sig.group(2)):
         return f"{m_sig.group(1)}{m_sig.group(2).replace('O', '0').replace('Q', '0')}"
 
-    m_tc = re.match(r'^([HC]?)([0-9OQ]{1,3}[A-C]{0,2}T)$', up)
+    m_tc = re.match(r'^([HC]?)([0-9OQ]+[A-C]{0,2}T)$', up)
     if m_tc and re.search(r'[0-9]', m_tc.group(2)):
         return f"{m_tc.group(1)}{m_tc.group(2).replace('O', '0').replace('Q', '0')}"
 
@@ -285,7 +281,8 @@ def run_dwg_pipeline(meta, segs, circles):
     bounds_norm = {"minX": min_x, "minY": min_y, "maxX": max_x, "maxY": max_y, "width": width, "height": height}
 
     char_h = estimate_char_height(segs, circles, bounds_norm)
-    base_scale = max(0.05, min(60.0, 34.0 / max(char_h, 1e-4)))
+    target_px_h = 30.0 if _rapid_ocr is not None else 34.0
+    base_scale = max(0.05, min(60.0, target_px_h / max(char_h, 1e-4)))
 
     max_tile_px_w = 3200.0
     max_tile_px_h = 2200.0
@@ -395,7 +392,9 @@ def run_dwg_pipeline(meta, segs, circles):
                 continue
             if re.match(r'^\d{1,2}$', clean) and (conf < 45 or wh < char_h * 0.4):
                 continue
-            if re.match(r'^(?:C\d|\d{1,3}A)$', clean, re.IGNORECASE) and conf < 45:
+            if re.match(r'^C\d$', clean, re.IGNORECASE) and conf < 45:
+                continue
+            if re.match(r'^\d{1,3}A$', clean, re.IGNORECASE) and conf < 32:
                 continue
             hits.append((clean, wx, wy, max(0.5, wh), conf))
         return hits

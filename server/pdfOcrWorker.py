@@ -33,7 +33,7 @@ except Exception:
 
 try:
     from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
-    _rapid_ocr = RapidOCR()
+    _rapid_ocr = RapidOCR(use_cls=False)
 except Exception:
     _rapid_ocr = None
 
@@ -132,7 +132,7 @@ def clean_ocr_token(raw):
         up = '/'.join(parts)
     if re.match(r'^1D[0-9OQ]{1,3}[A-Z]?$', up):
         up = 'ID' + up[2:]
-    m_trail_id = re.match(r'^([1-9]\d{1,2})1D$', up)
+    m_trail_id = re.match(r'^([1-9]\d{2})1D$', up)
     if m_trail_id:
         return f"{m_trail_id.group(1)} ID"
     m_stc = re.match(r'^S([0-9OQ]{1,2}[A-C]{0,2}T)$', up)
@@ -767,7 +767,7 @@ def process_pdf(pdf_path, page_num=1):
 
     # Hybrid CAD PDFs (native font RFIDs/notes + SHX-outlined signal/point/TC labels) must also run high-DPI tiled OCR.
     native_tokens = [w[4].strip().upper() for w in native_words]
-    native_has_rfids = sum(1 for t in native_tokens if re.match(r'^R[-–]?\d{2,4}(?:[-/]?[A-Z0-9]+)?$', t)) >= 5
+    native_has_rfids = sum(1 for t in native_tokens if re.match(r'^R[-–]?\d{2,}(?:[-/]?[A-Z0-9]+)?$', t)) >= 5
     native_has_points = sum(1 for t in native_tokens if re.match(r'^(?:P[-]?\d+[A-Z]?|PT[-]?\d+[A-Z]?)$', t)) >= 2
     native_has_tcs = sum(1 for t in native_tokens if re.match(r'^(?:\d+[A-Z]{0,2}T|C\d+T|\d+AC)$', t)) >= 2
     native_has_sigs = sum(1 for t in native_tokens if re.match(r'^(?:S|SH|ID|D)\d+[A-Z]?$', t)) >= 4
@@ -836,11 +836,11 @@ def process_pdf(pdf_path, page_num=1):
                     continue
                 if re.match(r'^\d{1,2}$', clean_word) and conf < (32 if pt_h >= 2.5 else 48):
                     continue
-                if re.match(r'^(?:C\d|\d{1,3}A)$', clean_word, re.IGNORECASE) and conf < 45:
+                if re.match(r'^(?:C\d|\d+A)$', clean_word, re.IGNORECASE) and conf < 45:
                     continue
 
                 # Skip redundant/corrupted OCR RFID tokens when native font already encodes RFIDs nearby
-                is_ocr_rfid = bool(re.match(r'^R[-–]?\d{2,4}(?:[-/]?[A-Z0-9]+)?$', clean_word, re.IGNORECASE))
+                is_ocr_rfid = bool(re.match(r'^R[-–]?\d{2,}(?:[-/]?[A-Z0-9]+)?$', clean_word, re.IGNORECASE))
                 if is_ocr_rfid and native_has_rfids:
                     if any(
                         re.match(r'^R[-–]?\d+', st, re.IGNORECASE)
