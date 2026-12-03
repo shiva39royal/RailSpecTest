@@ -138,7 +138,7 @@ export interface CircleAspect {
   x: number;
   y: number;
   r: number;
-  aspect: 'Green' | 'Yellow' | 'Double Yellow' | 'Red';
+  aspect: 'Green' | 'Yellow' | 'Double Yellow' | 'Red' | 'Blank';
   rawPattern: string;
   hasStrokes: boolean;
   isBlanked?: boolean;

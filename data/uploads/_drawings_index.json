@@ -1,0 +1,38 @@
+[
+  {
+    "filePath": "C:\\Users\\shiva\\OneDrive\\Desktop\\WORK\\railspectest\\data\\uploads\\drw_81ed5a21-237.dwg",
+    "drawing": {
+      "id": "drw_81ed5a21-237",
+      "fileName": "0_RFIDtag_TIN_Layout_Model_Stations_AESPL_C.dwg",
+      "format": "DWG",
+      "sizeBytes": 3580095,
+      "uploadedAt": "2026-12-03T10:44:32.946Z",
+      "role": "primary_layout",
+      "validationStatus": "valid",
+      "validationNotes": [
+        "Validated binary AutoCAD DWG header (AC1015).",
+        "Decoded DWG (AutoCAD 2000–2002 (AC1015)) with 1,007 entities, 15 layers, and 311 text annotations."
+      ],
+      "pageCount": 1,
+      "fileUrl": "/api/drawings/drw_81ed5a21-237/file"
+    }
+  },
+  {
+    "filePath": "C:\\Users\\shiva\\OneDrive\\Desktop\\WORK\\railspectest\\data\\uploads\\drw_662a3cb6-5d4.dwg",
+    "drawing": {
+      "id": "drw_662a3cb6-5d4",
+      "fileName": "WP_BT.dwg",
+      "format": "DWG",
+      "sizeBytes": 744536,
+      "uploadedAt": "2026-12-03T10:44:56.890Z",
+      "role": "primary_layout",
+      "validationStatus": "valid",
+      "validationNotes": [
+        "Validated binary AutoCAD DWG header (AC1032).",
+        "Decoded DWG (AutoCAD 2018–2024 (AC1032)) with 3,634 entities, 2 layers, and 431 text annotations."
+      ],
+      "pageCount": 1,
+      "fileUrl": "/api/drawings/drw_662a3cb6-5d4/file"
+    }
+  }
+]

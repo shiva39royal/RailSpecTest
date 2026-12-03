@@ -69,14 +69,8 @@ function deriveDynamicAspectPairs(
   settings: ExtractionSettings,
   isTurnoutRoute = false
 ): Array<{ aspectEntry: string; aspectExit: string; ma: string; osSpeed: string }> {
-  const entrySet = new Set(entry.aspects.length > 0 ? entry.aspects : ['Green', 'Yellow', 'Red']);
-  const exitSet = new Set(
-    exit && exit.aspects.length > 0
-      ? exit.aspects
-      : exit?.isDotted || exit?.signalType.toLowerCase().includes('automatic')
-        ? ['Green', 'Double Yellow', 'Yellow', 'Red']
-        : ['Green', 'Yellow', 'Red']
-  );
+  const entrySet = new Set(entry.aspects.length > 0 ? entry.aspects : ['Blank']);
+  const exitSet = new Set(exit && exit.aspects.length > 0 ? exit.aspects : ['Blank']);
   const normalOs = entry.isCallingOn
     ? String(settings.multiTurnoutSpeedKmph || 15)
     : isTurnoutRoute
@@ -155,6 +149,19 @@ function deriveDynamicAspectPairs(
 
   if (entryHas('Red') && !isDistantEntry) {
     addPair('Red', 'Nil', '15');
+  }
+
+  if (
+    pairs.length === 0 &&
+    (entryHas('Blank') || (!entryHas('Green') && !entryHas('Double Yellow') && !entryHas('Yellow') && !entryHas('Red')))
+  ) {
+    const exitAsp = exitHas('Red') ? 'Red' : 'Nil';
+    pairs.push({
+      aspectEntry: 'Blank',
+      aspectExit: exitAsp,
+      ma: '1',
+      osSpeed: normalOs,
+    });
   }
 
   if (pairs.length === 0) {

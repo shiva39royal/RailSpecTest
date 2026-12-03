@@ -1,6 +1,7 @@
 import { classifySignalByStrictRules } from '../../src/engine/kavachEngine';
 import type {
   AnnotatedText,
+  CircleAspect,
   DetectedRfidTag,
   DetectedSignal,
   ReviewSignalCandidate,
@@ -117,6 +118,39 @@ export function runStage3Signals(
 
   const trackRailMap = new Map<number, (typeof trackRails)[0]>();
   for (const tr of trackRails) trackRailMap.set(tr.railId, tr);
+
+  const extractAspectsFromChambers = (
+    chambers: CircleAspect[],
+    isCallingOn: boolean,
+    excludeRed: boolean
+  ): { aspects: string[]; aspectPatternText: string } => {
+    if (isCallingOn) {
+      return { aspects: ['Miniature'], aspectPatternText: 'Calling-on Miniature (C)' };
+    }
+    if (chambers.length === 0) {
+      return { aspects: ['Blank'], aspectPatternText: 'No chamber geometry detected' };
+    }
+    const maxGrpR = Math.max(...chambers.map((g) => g.r), medianLampR);
+    const largeStroked = chambers.filter((g) => !g.isBlanked && g.hasStrokes && g.r >= maxGrpR * 0.74);
+    const stroked = largeStroked.length > 0 ? largeStroked : chambers.filter((g) => !g.isBlanked && g.hasStrokes);
+    const patternText = chambers.map((g) => g.rawPattern).join(' + ');
+    if (stroked.length === 0) {
+      return { aspects: ['Blank'], aspectPatternText: patternText || 'Blank(No Strokes)' };
+    }
+    const aspectSet = new Set<string>();
+    for (const g of stroked) {
+      if (g.aspect !== 'Blank') aspectSet.add(g.aspect);
+    }
+    const yellowCount = stroked.filter((g) => g.aspect === 'Yellow').length;
+    if (yellowCount >= 2) aspectSet.add('Double Yellow');
+    const ordered = ['Green', 'Double Yellow', 'Yellow', 'Red'].filter(
+      (a) => aspectSet.has(a) && !(excludeRed && a === 'Red')
+    );
+    return {
+      aspects: ordered.length > 0 ? ordered : ['Blank'],
+      aspectPatternText: patternText,
+    };
+  };
 
   const totalSRoleTags = rfidTags.filter((rt) => rt.roleCode === 'S').length;
 
@@ -1041,16 +1075,6 @@ export function runStage3Signals(
     if (grp.length === 1 && /^SH[-]?\d+/i.test(firstSpec.normalizedLabel)) continue;
 
     const isDotted = isDottedHead;
-    const maxGrpR = Math.max(...grp.map((g) => g.r), medianLampR);
-    const largeNonBlanked = grp.filter((g) => !g.isBlanked && g.r >= maxGrpR * 0.74);
-    const activeLamps = largeNonBlanked.length > 0 ? largeNonBlanked : grp.filter((g) => !g.isBlanked);
-    const strokedActiveLamps = activeLamps.filter((g) => g.hasStrokes);
-    const aspectSourceLamps = strokedActiveLamps.length > 0 ? strokedActiveLamps : activeLamps;
-    const yellowCount = aspectSourceLamps.filter((g) => g.aspect === 'Yellow').length;
-    const aspectSet = new Set<string>();
-    for (const g of aspectSourceLamps) aspectSet.add(g.aspect);
-    // Only synthesize Double Yellow from 2 single diagonals when both circles actually had diagonal strokes (not Open-Circle placeholders)
-    if (yellowCount >= 2 && strokedActiveLamps.length >= 2) aspectSet.add('Double Yellow');
     const hasJri = grp.some((g) => g.hasJunctionRouteIndicator);
     const jriDir = grp.find((g) => g.junctionRouteDirection)?.junctionRouteDirection;
     const isAutoMarker =
@@ -1108,9 +1132,8 @@ export function runStage3Signals(
             : isAutoMarker
               ? 'Automatic Section'
               : cls.sectionType;
-      const sigAspects = ['Green', 'Double Yellow', 'Yellow', 'Red'].filter(
-        (a) => aspectSet.has(a) && !(a === 'Red' && (sp.compoundRole === 'distant' || effectiveSection === 'Absolute Block'))
-      );
+      const excludeRed = sp.compoundRole === 'distant' || effectiveSection === 'Absolute Block';
+      const extracted = extractAspectsFromChambers(grp, false, excludeRed);
 
       signals.push({
         id: `sig_${signals.length + 1}`,
@@ -1122,8 +1145,8 @@ export function runStage3Signals(
         y: cy,
         layer,
         blockSource,
-        aspects: sigAspects.length > 0 ? sigAspects : ['Yellow'],
-        aspectPatternText: grp.map((g) => g.rawPattern).join(' + '),
+        aspects: extracted.aspects,
+        aspectPatternText: extracted.aspectPatternText,
         hasJunctionRouteIndicator: hasJri,
         junctionRouteDirection: jriDir,
         isAutomaticMarker: isAutoMarker,
@@ -1414,13 +1437,13 @@ export function runStage3Signals(
           : footTag
             ? footTag.directionLabel
             : 'Unknown';
-      const fallbackAspects = cls.isCallingOn
-        ? ['Miniature']
-        : effectiveSection === 'Absolute Block'
-          ? ['Green', 'Double Yellow', 'Yellow']
-          : line.includes('LOOP')
-            ? ['Yellow', 'Red']
-            : ['Green', 'Double Yellow', 'Yellow', 'Red'];
+      const nearbyChambers = circleAspects.filter(
+        (c) =>
+          Math.abs(c.y - t.y) <= Math.max(12 * localScale, medianLampR * 5) &&
+          Math.abs(c.x - t.x) <= Math.max(28 * localScale, medianLampR * 12)
+      );
+      const excludeRedFb = sp.compoundRole === 'distant' || effectiveSection === 'Absolute Block';
+      const fbExtracted = extractAspectsFromChambers(nearbyChambers, cls.isCallingOn, excludeRedFb);
 
       claimedMainLabels.add(fbClaimKey);
       emitted = true;
@@ -1435,8 +1458,8 @@ export function runStage3Signals(
         y: t.y,
         layer: t.layer,
         blockSource: t.blockSource,
-        aspects: fallbackAspects,
-        aspectPatternText: cls.isCallingOn ? 'Calling-on Miniature (C)' : 'Detected from layout label',
+        aspects: fbExtracted.aspects,
+        aspectPatternText: fbExtracted.aspectPatternText,
         facing: fbFacing,
         directionLabel: fbDirection,
         postFacing: fbPostFacing,

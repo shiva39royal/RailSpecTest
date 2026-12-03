@@ -997,7 +997,7 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
         x: c.x,
         y: c.y,
         r: c.r,
-        aspect: 'Yellow',
+        aspect: 'Blank',
         rawPattern: 'Blanked(Black)',
         hasStrokes: false,
         isBlanked: true,
@@ -1012,9 +1012,9 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
 
     let horiz = 0, vert = 0, diagPos = 0, diagNeg = 0;
     for (const s of chordGrid.queryRadius(c.x, c.y, c.r * 1.25)) {
-      if (Math.hypot(s.mx - c.x, s.my - c.y) > c.r * 0.52) continue;
+      if (Math.hypot(s.mx - c.x, s.my - c.y) > c.r * 0.48) continue;
       if (s.len < c.r * 0.55 || s.len > c.r * 2.4) continue;
-      if (Math.hypot(s.x1 - c.x, s.y1 - c.y) > c.r * 1.14 || Math.hypot(s.x2 - c.x, s.y2 - c.y) > c.r * 1.14) continue;
+      if (Math.hypot(s.x1 - c.x, s.y1 - c.y) > c.r * 1.06 || Math.hypot(s.x2 - c.x, s.y2 - c.y) > c.r * 1.06) continue;
       const angleDeg = ((Math.atan2(s.y2 - s.y1, s.x2 - s.x1) * 180) / Math.PI + 180) % 180;
       if (angleDeg <= 18 || angleDeg >= 162) horiz++;
       else if (angleDeg >= 72 && angleDeg <= 108) vert++;
@@ -1032,7 +1032,7 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
         x: c.x,
         y: c.y,
         r: c.r,
-        aspect: 'Yellow',
+        aspect: 'Blank',
         rawPattern: 'Blanked(Black)',
         hasStrokes: false,
         isBlanked: true,
@@ -1044,12 +1044,15 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
       continue;
     }
 
-    let aspect: CircleAspect['aspect'] = 'Yellow';
-    let rawPattern = 'Diagonal(Yellow)';
-    if (horiz >= 1 && vert === 0 && diagPos === 0 && diagNeg === 0) {
+    let aspect: CircleAspect['aspect'] = 'Blank';
+    let rawPattern = 'Open-Circle(Blank)';
+    let hasDiagnosticStrokes = true;
+    let circleBlanked = false;
+    const diagTotal = diagPos + diagNeg;
+    if (horiz >= 1 && (horiz >= 2 * (vert + diagTotal) || (vert === 0 && diagTotal === 0))) {
       aspect = 'Green';
       rawPattern = horiz >= 2 ? 'Double-Horizontal(Green)' : 'Horizontal(Green)';
-    } else if (vert >= 1 && horiz === 0 && diagPos === 0 && diagNeg === 0) {
+    } else if (vert >= 1 && (vert >= 2 * (horiz + diagTotal) || (horiz === 0 && diagTotal === 0))) {
       aspect = 'Red';
       rawPattern = vert >= 2 ? 'Double-Vertical(Red)' : 'Vertical(Red)';
     } else if (diagPos >= 2 || diagNeg >= 2) {
@@ -1058,6 +1061,12 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     } else if (diagPos >= 1 && diagNeg >= 1) {
       aspect = 'Yellow';
       rawPattern = 'Cross-Diagonal(Yellow)';
+    } else if (diagTotal >= 1) {
+      aspect = 'Yellow';
+      rawPattern = 'Diagonal(Yellow)';
+    } else {
+      hasDiagnosticStrokes = false;
+      circleBlanked = true;
     }
     const caObj: CircleAspect = {
       x: c.x,
@@ -1065,14 +1074,15 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
       r: c.r,
       aspect,
       rawPattern,
-      hasStrokes: true,
+      hasStrokes: hasDiagnosticStrokes,
+      isBlanked: circleBlanked || undefined,
       hasJunctionRouteIndicator,
       junctionRouteDirection,
       blockSource: c.blockSource,
       layer: c.layer,
     };
     circleAspects.push(caObj);
-    strokedAspects.push(caObj);
+    if (hasDiagnosticStrokes) strokedAspects.push(caObj);
   }
 
   // Admit open/unhatched uniform multi-lamp collinear circles (e.g. Chitgidda open-circle heads & scanned JANKAMPET lamps)
@@ -1106,9 +1116,10 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
         x: c.x,
         y: c.y,
         r: c.r,
-        aspect: 'Yellow',
-        rawPattern: 'Open-Circle(Yellow)',
+        aspect: 'Blank',
+        rawPattern: 'Open-Circle(Blank)',
         hasStrokes: false,
+        isBlanked: true,
         blockSource: c.blockSource,
         layer: c.layer,
       });
