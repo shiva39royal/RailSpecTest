@@ -1,22 +1,25 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Columns2,
   Cpu,
-  Download,
+  ExternalLink,
   Eye,
   FileCheck2,
-  GitBranch,
+  Info,
   LayoutDashboard,
   PanelLeftClose,
   PanelLeftOpen,
   Play,
+  Rows2,
   Save,
   Settings,
-  ShieldCheck,
   Table2,
-  TrainTrack,
+  TrainFront,
   Upload,
 } from 'lucide-react';
+import { MarketingWebsite } from './components/MarketingWebsite';
+import { TrainMovementFlow } from './components/TrainMovementFlow';
 import {
   DEFAULT_EXTRACTION_SETTINGS,
   KAVACH_SPEC_TABLES,
@@ -96,14 +99,32 @@ const NAV_ITEMS: Array<{
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'upload', label: 'Upload Drawings', icon: Upload },
     { id: 'viewer', label: 'Drawing Viewer', icon: Eye },
+    { id: 'workbench', label: 'Lumen Split', icon: Columns2 },
     { id: 'extraction', label: 'Extraction', icon: Cpu },
     { id: 'tables', label: 'Generated Tables', icon: Table2 },
     { id: 'preview', label: 'Final Preview', icon: FileCheck2 },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
 
+function isShowcaseRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  const params = new URLSearchParams(window.location.search);
+  return params.get('view') === 'showcase' || window.location.hash === '#/showcase';
+}
+
 export default function App() {
+  if (isShowcaseRoute()) {
+    return <MarketingWebsite />;
+  }
+
+  return <XTractorStudioApp />;
+}
+
+function XTractorStudioApp() {
   const [activeNav, setActiveNav] = useState<NavigationSection>('dashboard');
+  const [splitDirection, setSplitDirection] = useState<'horizontal' | 'vertical'>('horizontal');
+  const [showTrainFlowInWorkbench, setShowTrainFlowInWorkbench] = useState<boolean>(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState<boolean>(false);
   const [project, setProject] = useState<WorkspaceProject>(() => {
     try {
       const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
@@ -167,13 +188,16 @@ export default function App() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && (e.key === 'b' || e.key === 'B')) {
-        const target = e.target as HTMLElement;
-        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
-          return;
-        }
         e.preventDefault();
         setIsSidebarCollapsed((prev) => !prev);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === '\\') {
+        e.preventDefault();
+        setSplitDirection((prev) => (prev === 'horizontal' ? 'vertical' : 'horizontal'));
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -181,6 +205,7 @@ export default function App() {
   }, []);
 
   const handleNavigate = useCallback((section: NavigationSection) => {
+    setMobileSidebarOpen(false);
     if (section === 'components') {
       setExtractionSubTab('components');
       setActiveNav('extraction');
@@ -195,6 +220,11 @@ export default function App() {
       }
       setActiveNav(section);
     }
+  }, []);
+
+  const openMarketingWebsite = useCallback(() => {
+    const url = `${window.location.origin}/?view=showcase`;
+    window.open(url, '_blank', 'noopener,noreferrer');
   }, []);
 
   const drawingFilesRef = useRef<Map<string, File>>(new Map());
@@ -1043,42 +1073,60 @@ export default function App() {
   );
 
   const errorCount = project.validationIssues.filter((i) => i.severity === 'error').length;
+  const warningCount = project.validationIssues.filter((i) => i.severity === 'warning').length;
   const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeNav) || NAV_ITEMS[0];
 
+  const isViewerOrWorkbench = activeNav === 'viewer' || activeNav === 'workbench';
+
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-slate-50 text-slate-900">
-      {/* Persistent Left-Side Engineering Navigation Rail */}
+    <div className="flex h-screen w-full overflow-hidden bg-[#f1f5f9] text-slate-900 xt-rail-grid">
+      {/* Mobile Sidebar Backdrop */}
+      {mobileSidebarOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-slate-900/35 backdrop-blur-xs md:hidden no-print"
+          onClick={() => setMobileSidebarOpen(false)}
+        />
+      )}
+
+      {/* Daylight Frosted Glass Navigation Rail */}
       <aside
-        className={`bg-[#0F172A] text-slate-200 flex flex-col shrink-0 border-r border-slate-800 no-print transition-all duration-200 ease-in-out ${
-          isSidebarCollapsed
-            ? 'w-0 overflow-hidden border-r-0 opacity-0 pointer-events-none'
-            : 'w-64 opacity-100'
+        className={`xt-glass-shell border-r flex flex-col shrink-0 no-print transition-all duration-200 ease-in-out z-40 ${
+          mobileSidebarOpen
+            ? 'fixed inset-y-0 left-0 w-68 max-w-[85vw] shadow-2xl bg-white/95'
+            : 'hidden md:flex'
+        } ${
+          !mobileSidebarOpen && isSidebarCollapsed
+            ? 'md:w-0 md:overflow-hidden md:border-r-0 md:opacity-0 md:pointer-events-none'
+            : 'md:w-64 opacity-100'
         }`}
       >
-        <div className="h-16 px-4 flex items-center justify-between border-b border-slate-800 shrink-0 w-full">
+        <div className="h-16 px-4 flex items-center justify-between border-b border-slate-200/80 shrink-0 w-full">
           <button
             type="button"
             onClick={handleReloadFreshUpload}
-            className="flex flex-col justify-center text-left hover:opacity-90 transition-opacity group cursor-pointer"
+            className="min-h-[40px] flex flex-col justify-center text-left hover:opacity-90 transition-opacity group cursor-pointer"
             title="X-Tractor Home — Click to start fresh upload / reload"
           >
             <div className="flex items-baseline leading-none tracking-tight">
-              <span className="text-[26px] font-black text-emerald-400">X</span>
-              <span className="text-[18px] font-normal text-white">-Tractor</span>
+              <span className="text-[26px] font-black text-[#07518a]">X</span>
+              <span className="text-[18px] font-semibold text-slate-900">-Tractor</span>
             </div>
             {/* Horizontal railway track directly under the name */}
             <svg className="w-20 h-1.5 mt-1" viewBox="0 0 72 6" fill="none" xmlns="http://www.w3.org/2000/svg">
-              <line x1="0" y1="1" x2="72" y2="1" stroke="#475569" strokeWidth="1" strokeLinecap="round" />
-              <line x1="0" y1="5" x2="72" y2="5" stroke="#475569" strokeWidth="1" strokeLinecap="round" />
+              <line x1="0" y1="1" x2="72" y2="1" stroke="#64748b" strokeWidth="1" strokeLinecap="round" />
+              <line x1="0" y1="5" x2="72" y2="5" stroke="#64748b" strokeWidth="1" strokeLinecap="round" />
               {[4, 12, 20, 28, 36, 44, 52, 60, 68].map((x) => (
-                <line key={x} x1={x} y1="0" x2={x} y2="6" stroke="#64748b" strokeWidth="1.5" strokeLinecap="round" />
+                <line key={x} x1={x} y1="0" x2={x} y2="6" stroke="#475569" strokeWidth="1.5" strokeLinecap="round" />
               ))}
             </svg>
           </button>
           <button
             type="button"
-            onClick={() => setIsSidebarCollapsed(true)}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+            onClick={() => {
+              setMobileSidebarOpen(false);
+              setIsSidebarCollapsed(true);
+            }}
+            className="min-h-[36px] min-w-[36px] p-1.5 rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 transition-colors cursor-pointer flex items-center justify-center"
             title="Hide Sidebar (Ctrl+B)"
             aria-label="Hide Sidebar"
           >
@@ -1086,8 +1134,29 @@ export default function App() {
           </button>
         </div>
 
+        {/* Active Station Pill */}
+        <div className="px-3 pt-3 pb-1">
+          <div className="px-3 py-2 rounded-xl bg-white/85 border border-slate-200 text-[11px]">
+            <div className="flex items-center justify-between gap-2 text-slate-500 font-mono text-[10px]">
+              <span>ACTIVE STATION</span>
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  project.extractionStatus === 'completed'
+                    ? 'bg-emerald-500'
+                    : project.extractionStatus === 'running'
+                      ? 'bg-cyan-500 animate-pulse'
+                      : 'bg-slate-400'
+                }`}
+              />
+            </div>
+            <div className="font-semibold text-slate-900 truncate mt-0.5">
+              {project.metadata?.stationName || project.name}
+            </div>
+          </div>
+        </div>
+
         {/* Navigation Links */}
-        <nav className="flex-1 overflow-y-auto py-3 px-3 space-y-0.5">
+        <nav className="flex-1 overflow-y-auto py-2 px-3 space-y-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeNav === item.id;
@@ -1097,67 +1166,139 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => handleNavigate(item.id)}
-                className={`w-full px-3 py-2 rounded-md text-xs font-medium flex items-center gap-2.5 transition-colors whitespace-nowrap ${isActive
-                  ? 'bg-blue-700 text-white font-semibold'
-                  : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
-                  }`}
+                className={`w-full min-h-[40px] px-3 py-2 rounded-xl text-xs font-medium flex items-center justify-between gap-2.5 transition-all whitespace-nowrap cursor-pointer ${
+                  isActive
+                    ? 'bg-gradient-to-r from-[#07518a] to-cyan-600 text-white font-semibold shadow-sm'
+                    : 'text-slate-700 hover:bg-slate-200/70 hover:text-slate-900'
+                }`}
               >
-                <Icon className="w-4 h-4 shrink-0 opacity-90" />
-                <span className="truncate">{item.label}</span>
+                <span className="flex items-center gap-2.5 truncate">
+                  <Icon className="w-4 h-4 shrink-0 opacity-90" />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {item.id === 'tables' && errorCount > 0 && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
+                      isActive
+                        ? 'bg-white/20 text-white'
+                        : 'bg-red-100 text-red-700 border border-red-200'
+                    }`}
+                  >
+                    {errorCount}
+                  </span>
+                )}
               </button>
             );
           })}
         </nav>
+
+        {/* Bottom Sidebar Footer: Info (i-circle) Marketing Website Trigger + Brihaspathi Rail */}
+        <div className="p-3 border-t border-slate-200/80 space-y-2 shrink-0">
+          <button
+            type="button"
+            onClick={openMarketingWebsite}
+            className="w-full min-h-[42px] px-3 py-2 rounded-xl text-xs font-semibold flex items-center justify-between gap-2 text-[#07518a] bg-cyan-500/12 hover:bg-cyan-500/20 border border-cyan-500/30 transition-colors cursor-pointer"
+            title="Open X-Tractor Showcase Website in a new tab"
+          >
+            <span className="flex items-center gap-2.5">
+              <Info className="w-4 h-4 shrink-0" />
+              <span>About X-Tractor</span>
+            </span>
+            <ExternalLink className="w-3.5 h-3.5 opacity-80 shrink-0" />
+          </button>
+
+          <div className="px-2 flex items-center gap-2 text-[11px] text-slate-600">
+            <img src="/assets/brihaspathi_logo.png" alt="Brihaspathi Rail" className="h-5 w-auto rounded-xs bg-white px-0.5 border border-slate-200" />
+            <span className="truncate font-semibold text-[#07518a]">Brihaspathi Rail</span>
+          </div>
+        </div>
       </aside>
 
       {/* Main Content Shell */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        {/* Clean Contextual Top Bar */}
-        <header className="h-14 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4 shrink-0 no-print">
-          <div className="flex items-center gap-3 min-w-0">
-            {/* Toggle Sidebar Button */}
+        {/* Daylight Glass Top Command Bar */}
+        <header className="min-h-14 py-2 xt-glass-shell border-b px-3 sm:px-6 flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0 no-print">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            {/* Mobile Drawer Trigger */}
+            <button
+              type="button"
+              onClick={() => setMobileSidebarOpen((v) => !v)}
+              className="md:hidden min-h-[38px] min-w-[38px] p-2 rounded-xl text-slate-700 hover:bg-slate-200/70 border border-slate-300 bg-white/80 flex items-center justify-center cursor-pointer shrink-0"
+              aria-label="Toggle Navigation"
+            >
+              <PanelLeftOpen className="w-4 h-4 text-[#07518a]" />
+            </button>
+
+            {/* Desktop Toggle Sidebar Button */}
             <button
               type="button"
               onClick={() => setIsSidebarCollapsed((prev) => !prev)}
-              className="p-1.5 -ml-1 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors flex items-center justify-center shrink-0 border border-slate-200 shadow-2xs cursor-pointer"
+              className="hidden md:flex min-h-[36px] min-w-[36px] p-1.5 -ml-1 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-200/70 transition-colors items-center justify-center shrink-0 border border-slate-300 bg-white/80 cursor-pointer"
               title={isSidebarCollapsed ? 'Show Sidebar (Ctrl+B)' : 'Hide Sidebar (Ctrl+B)'}
               aria-label={isSidebarCollapsed ? 'Show Sidebar' : 'Hide Sidebar'}
             >
               {isSidebarCollapsed ? (
-                <PanelLeftOpen className="w-4 h-4 text-blue-700" />
+                <PanelLeftOpen className="w-4 h-4 text-[#07518a]" />
               ) : (
-                <PanelLeftClose className="w-4 h-4 text-slate-600" />
+                <PanelLeftClose className="w-4 h-4" />
               )}
             </button>
 
-            {/* X-Tractor logo with green bold X and horizontal track under */}
+            {/* X-Tractor logo */}
             <div className="flex flex-col items-start leading-none shrink-0">
               <div className="flex items-baseline tracking-tight">
-                <span className="text-[26px] font-black text-emerald-600">X</span>
-                <span className="text-[18px] font-normal text-black">-Tractor</span>
+                <span className="text-[22px] sm:text-[26px] font-black text-[#07518a]">X</span>
+                <span className="text-[16px] sm:text-[18px] font-semibold text-slate-900">-Tractor</span>
               </div>
-              {/* Horizontal railway track directly under the name */}
-              <svg className="w-20 h-1.5 mt-0.5" viewBox="0 0 72 6" fill="none" xmlns="http://www.w3.org/2000/svg">
-                <line x1="0" y1="1" x2="72" y2="1" stroke="#334155" strokeWidth="1" strokeLinecap="round" />
-                <line x1="0" y1="5" x2="72" y2="5" stroke="#334155" strokeWidth="1" strokeLinecap="round" />
+              <svg className="w-16 sm:w-20 h-1.5 mt-0.5" viewBox="0 0 72 6" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <line x1="0" y1="1" x2="72" y2="1" stroke="#64748b" strokeWidth="1" strokeLinecap="round" />
+                <line x1="0" y1="5" x2="72" y2="5" stroke="#64748b" strokeWidth="1" strokeLinecap="round" />
                 {[4, 12, 20, 28, 36, 44, 52, 60, 68].map((x) => (
                   <line key={x} x1={x} y1="0" x2={x} y2="6" stroke="#475569" strokeWidth="1.5" strokeLinecap="round" />
                 ))}
               </svg>
             </div>
-            <span className="text-slate-300 font-light text-base" aria-hidden="true">/</span>
-            <span className="text-slate-800 font-semibold text-xs whitespace-nowrap truncate">
+            <span className="text-slate-300 font-light text-base hidden sm:inline" aria-hidden="true">/</span>
+            <span className="text-slate-800 font-semibold text-xs whitespace-nowrap truncate hidden sm:inline">
               {activeNavMeta?.label || activeNav}
             </span>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
-            {activeDrawing && activeNav !== 'extraction' && activeNav !== 'viewer' && activeNav !== 'tables' && activeNav !== 'preview' && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {/* Lumen Split Controls when in Workbench */}
+            {activeNav === 'workbench' && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowTrainFlowInWorkbench((v) => !v)}
+                  className={`min-h-[36px] px-3 py-1.5 rounded-xl text-[11px] font-semibold border flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                    showTrainFlowInWorkbench
+                      ? 'bg-cyan-500/15 text-[#07518a] border-cyan-500/40'
+                      : 'border-slate-300 bg-white/80 text-slate-700 hover:bg-white'
+                  }`}
+                  title="Toggle Live Train Movement & RFID Flow Strip"
+                >
+                  <TrainFront className="w-3.5 h-3.5 shrink-0" />
+                  <span>Train Flow</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSplitDirection((d) => (d === 'horizontal' ? 'vertical' : 'horizontal'))}
+                  className="min-h-[36px] px-3 py-1.5 rounded-xl text-[11px] font-semibold border border-slate-300 bg-white/80 hover:bg-white text-slate-700 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  title="Toggle Side-by-Side / Top-Bottom Split (Ctrl+\)"
+                >
+                  {splitDirection === 'horizontal' ? <Rows2 className="w-3.5 h-3.5 text-[#07518a]" /> : <Columns2 className="w-3.5 h-3.5 text-[#07518a]" />}
+                  <span className="hidden sm:inline">{splitDirection === 'horizontal' ? 'Top/Bottom' : 'Side-by-Side'}</span>
+                </button>
+              </div>
+            )}
+
+            {activeDrawing && activeNav !== 'extraction' && activeNav !== 'viewer' && activeNav !== 'tables' && activeNav !== 'preview' && activeNav !== 'workbench' && (
               <button
                 type="button"
                 onClick={handleStartExtraction}
                 disabled={project.extractionStatus === 'running'}
-                className="px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-blue-400 rounded-md flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-white bg-gradient-to-r from-[#07518a] to-cyan-600 hover:brightness-110 disabled:opacity-50 rounded-xl flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
                 {project.extractionStatus === 'running' ? 'Extracting...' : 'Start Extraction'}
@@ -1168,36 +1309,105 @@ export default function App() {
               activeNav !== 'viewer' &&
               activeNav !== 'extraction' &&
               activeNav !== 'tables' &&
-              activeNav !== 'preview' && (
+              activeNav !== 'preview' &&
+              activeNav !== 'workbench' && (
                 <button
                   type="button"
                   onClick={() => handleSaveAndValidate(true)}
                   disabled={isSaving}
-                  className="px-3.5 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-md flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  className="min-h-[36px] px-3.5 py-1.5 text-xs font-medium text-slate-800 bg-white/85 hover:bg-white border border-slate-300 rounded-xl flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Save className="w-3.5 h-3.5" />
-                  Save & Preview
+                  Save &amp; Preview
                 </button>
               )}
           </div>
         </header>
 
-        {/* Main Scrollable Viewport */}
-        <main className="flex-1 overflow-y-auto p-6">
-          {/* Keep DrawingViewer mounted so pan/zoom & CAD layer state stays preserved across tab switches */}
-          <div className={activeNav === 'viewer' ? 'block' : 'hidden'}>
-            <DrawingViewer
-              drawing={activeDrawing}
-              metadata={project.metadata}
-              pageNumber={project.activePageNumber}
-              onPageNumberChange={(page) =>
-                setProject((prev) => ({ ...prev, activePageNumber: page }))
+        {/* Main Scrollable Viewport (Solid Engineering Data Scope) */}
+        <main className={`flex-1 overflow-y-auto overflow-x-hidden xt-workspace-scope ${activeNav === 'workbench' ? 'p-2.5 sm:p-4' : 'p-3 sm:p-6'}`}>
+          {activeNav === 'workbench' && showTrainFlowInWorkbench && (
+            <div className="mb-3">
+              <TrainMovementFlow project={project} />
+            </div>
+          )}
+
+          <div
+            className={
+              activeNav === 'workbench'
+                ? `flex gap-3 min-h-[calc(100vh-10rem)] ${
+                    splitDirection === 'horizontal' ? 'flex-col xl:flex-row' : 'flex-col'
+                  }`
+                : ''
+            }
+          >
+            {/* Keep DrawingViewer mounted so pan/zoom & CAD layer state stays preserved across tab switches */}
+            <div
+              className={
+                !isViewerOrWorkbench
+                  ? 'hidden'
+                  : activeNav === 'workbench'
+                    ? `${splitDirection === 'horizontal' ? 'w-full xl:w-[48%] min-w-0' : 'w-full min-w-0'} xt-solid-surface rounded-2xl border border-slate-200 p-2.5 sm:p-3 overflow-auto`
+                    : 'block min-w-0'
               }
-              onStartExtraction={handleStartExtraction}
-              extractionRunning={project.extractionStatus === 'running'}
-              onHydrateCadData={handleHydrateCadData}
-              onNavigateUpload={() => handleNavigate('upload')}
-            />
+            >
+              <DrawingViewer
+                drawing={activeDrawing}
+                metadata={project.metadata}
+                pageNumber={project.activePageNumber}
+                onPageNumberChange={(page) =>
+                  setProject((prev) => ({ ...prev, activePageNumber: page }))
+                }
+                onStartExtraction={handleStartExtraction}
+                extractionRunning={project.extractionStatus === 'running'}
+                onHydrateCadData={handleHydrateCadData}
+                onNavigateUpload={() => handleNavigate('upload')}
+              />
+            </div>
+
+            {/* Luminous Cyan Glass Divider in Workbench Mode */}
+            {activeNav === 'workbench' && (
+              <div
+                className={
+                  splitDirection === 'horizontal'
+                    ? 'hidden xl:block w-1.5 rounded-full xt-lumen-divider-v shrink-0'
+                    : 'h-1.5 rounded-full xt-lumen-divider-h shrink-0'
+                }
+                title="Lumen Split Divider — Ctrl+\ to toggle orientation"
+              />
+            )}
+
+            {activeNav === 'workbench' && (
+              <div
+                className={`${
+                  splitDirection === 'horizontal' ? 'w-full xl:flex-1 min-w-0' : 'w-full min-w-0'
+                } xt-solid-surface rounded-2xl border border-slate-200 p-2.5 sm:p-3 overflow-auto`}
+              >
+                <GeneratedTablesWorkspace
+                  activeTableId={activeTableId}
+                  onSelectTable={setActiveTableId}
+                  selectedTableIds={selectedTableIds}
+                  onChangeSelectedTables={handleChangeSelectedTables}
+                  tables={project.tables}
+                  metadata={project.metadata}
+                  validationIssues={project.validationIssues}
+                  focusedCell={focusedCell}
+                  onClearFocusedCell={() => setFocusedCell(null)}
+                  onUpdateCell={handleUpdateCell}
+                  onFormatCell={handleFormatCell}
+                  onRevertCell={handleRevertCell}
+                  onAddRow={handleAddRow}
+                  onDuplicateRow={handleDuplicateRow}
+                  onDeleteRow={handleDeleteRow}
+                  onUpdateMetadata={handleUpdateMetadata}
+                  onSaveAndValidate={() => handleSaveAndValidate(true)}
+                  isSaving={isSaving}
+                  savedProjects={savedProjects}
+                  currentProjectId={selectedStationLayoutId}
+                  onLoadProject={(id) => handleLoadProject(id, 'workbench')}
+                />
+              </div>
+            )}
           </div>
 
           {activeNav === 'dashboard' && (
@@ -1307,12 +1517,33 @@ export default function App() {
             />
           )}
         </main>
+
+        {/* Glass Engineering Status Bar */}
+        <footer className="h-8 xt-glass-shell border-t px-3 sm:px-4 flex items-center justify-between gap-3 text-[11px] font-mono text-slate-600 shrink-0 no-print">
+          <div className="flex items-center gap-2.5 truncate">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+              <span>Offline Engine Ready</span>
+            </span>
+            <span className="hidden sm:inline text-slate-300">|</span>
+            <span className="hidden sm:inline truncate">RDSO/SPN/196/2020 v4.0 Amdt-6</span>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <span className={errorCount > 0 ? 'text-red-600 font-semibold' : ''}>
+              {errorCount} Err
+            </span>
+            <span className={warningCount > 0 ? 'text-amber-700' : ''}>
+              {warningCount} Warn
+            </span>
+            <span className="hidden md:inline text-slate-400">Ctrl+B Rail · Ctrl+\ Split</span>
+          </div>
+        </footer>
       </div>
 
       {/* Non-intrusive Toast Notification */}
       {toast && (
         <div
-          className={`fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-md shadow-lg border text-xs font-medium flex items-center gap-2 max-w-md no-print ${toast.tone === 'error'
+          className={`fixed bottom-10 right-5 z-50 px-4 py-2.5 rounded-xl shadow-xl border text-xs font-medium flex items-center gap-2 max-w-md no-print ${toast.tone === 'error'
             ? 'bg-red-950 text-red-50 border-red-800'
             : toast.tone === 'success'
               ? 'bg-emerald-950 text-emerald-50 border-emerald-800'
@@ -1328,6 +1559,7 @@ export default function App() {
       <LandingPageModal
         isOpen={isLandingOpen}
         onClose={() => setIsLandingOpen(false)}
+        onOpenShowcase={openMarketingWebsite}
       />
     </div>
   );

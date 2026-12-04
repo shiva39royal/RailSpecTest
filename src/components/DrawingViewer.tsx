@@ -1014,7 +1014,7 @@ export function DrawingViewer({
       (Math.abs(pdfScaleDelta - 1) > 0.001 || Math.abs(pdfDx) > 0.5 || Math.abs(pdfDy) > 0.5);
 
     return (
-      <div className="flex flex-col h-[calc(100vh-116px)] min-h-[560px] bg-white border border-slate-200 rounded-lg overflow-hidden">
+      <div className="flex flex-col h-[calc(100vh-124px)] min-h-[420px] sm:min-h-[520px] bg-white border border-slate-200 rounded-lg overflow-hidden">
         {/* Precision Viewer Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5 bg-slate-50 border-b border-slate-200">
           <div className="flex items-center gap-2.5 min-w-0">

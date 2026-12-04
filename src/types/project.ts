@@ -4,6 +4,7 @@ export type NavigationSection =
   | 'dashboard'
   | 'upload'
   | 'viewer'
+  | 'workbench'
   | 'extraction'
   | 'components'
   | 'tables'

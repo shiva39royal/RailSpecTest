@@ -1,9 +1,24 @@
 @import "tailwindcss";
 
 @theme {
-  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
-  --font-sans: "Public Sans", system-ui, -apple-system, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Inter", system-ui, -apple-system, sans-serif;
+  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root {
+  --xt-bg: #f1f5f9;
+  --xt-surface: #ffffff;
+  --xt-surface-elevated: #f8fafc;
+  --xt-glass: rgba(255, 255, 255, 0.78);
+  --xt-glass-strong: rgba(255, 255, 255, 0.9);
+  --xt-glass-border: rgba(15, 23, 42, 0.1);
+  --xt-text: #0f172a;
+  --xt-text-muted: #475569;
+  --xt-accent: #0891b2;
+  --xt-accent-glow: rgba(8, 145, 178, 0.22);
+  --xt-btl-blue: #07518a;
+  --xt-btl-dark: #063f6b;
 }
 
 @layer base {
@@ -12,6 +27,9 @@
   #root {
     height: 100%;
     font-family: var(--font-sans);
+    background-color: var(--xt-bg);
+    color: var(--xt-text);
+    overflow-x: hidden;
   }
 
   h1,
@@ -20,10 +38,152 @@
   h4 {
     font-family: var(--font-display);
   }
+
+  button,
+  [role="button"],
+  a {
+    touch-action: manipulation;
+  }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Engineered Daylight Glass UI primitives (strictly for chrome, bars, dividers, overlays) */
+.xt-glass-shell {
+  background: var(--xt-glass);
+  backdrop-filter: blur(18px) saturate(155%);
+  -webkit-backdrop-filter: blur(18px) saturate(155%);
+  border-color: var(--xt-glass-border);
+}
+
+.xt-glass-card {
+  background: var(--xt-glass-strong);
+  backdrop-filter: blur(16px) saturate(145%);
+  -webkit-backdrop-filter: blur(16px) saturate(145%);
+  border: 1px solid var(--xt-glass-border);
+  box-shadow: 0 8px 28px -10px rgba(7, 81, 138, 0.12);
+}
+
+/* Solid opaque surfaces for engineering tables, CAD drawings, and RDSO values */
+.xt-solid-surface {
+  background-color: var(--xt-surface);
+  color: var(--xt-text);
+}
+
+/* Luminous cyan glass divider for Lumen Split */
+.xt-lumen-divider-v {
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(8, 145, 178, 0.4) 25%,
+    rgba(34, 184, 207, 0.85) 50%,
+    rgba(8, 145, 178, 0.4) 75%,
+    transparent 100%
+  );
+  box-shadow: 0 0 12px var(--xt-accent-glow);
+}
+
+.xt-lumen-divider-h {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(8, 145, 178, 0.4) 25%,
+    rgba(34, 184, 207, 0.85) 50%,
+    rgba(8, 145, 178, 0.4) 75%,
+    transparent 100%
+  );
+  box-shadow: 0 0 12px var(--xt-accent-glow);
+}
+
+/* Subtle engineering grid background for canvas/showcase */
+.xt-rail-grid {
+  background-image:
+    linear-gradient(to right, rgba(7, 81, 138, 0.055) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(7, 81, 138, 0.055) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+/* Rich Daylight Aurora & Flowing Backdrop for Marketing Website */
+.xt-day-aurora {
+  background:
+    radial-gradient(ellipse 70% 50% at 15% 10%, rgba(34, 184, 207, 0.16), transparent 65%),
+    radial-gradient(ellipse 65% 45% at 85% 22%, rgba(7, 81, 138, 0.14), transparent 65%),
+    radial-gradient(ellipse 60% 50% at 20% 65%, rgba(14, 165, 233, 0.12), transparent 65%),
+    radial-gradient(ellipse 75% 55% at 85% 88%, rgba(16, 185, 129, 0.10), transparent 65%),
+    #eef4fa;
+}
+
+@keyframes xt-aurora-drift {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(24px, -18px, 0) scale(1.06);
+  }
+}
+
+.animate-aurora-slow {
+  animation: xt-aurora-drift 14s ease-in-out infinite;
+}
+
+.xt-print-paper {
+  background-color: #ffffff !important;
+  color: #0f172a !important;
+}
+
+/* 3D Perspective utilities */
+.xt-perspective-1200 {
+  perspective: 1200px;
+}
+.xt-preserve-3d {
+  transform-style: preserve-3d;
+}
+
+@keyframes xt-rail-flow {
+  0% {
+    stroke-dashoffset: 48;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-rail-flow {
+  stroke-dasharray: 8 8;
+  animation: xt-rail-flow 1.1s linear infinite;
+}
+
+@keyframes xt-wheel-spin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-wheel-spin {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: xt-wheel-spin 0.65s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-rail-flow,
+  .animate-wheel-spin {
+    animation: none !important;
+  }
+}
+
+/* Hide horizontal scrollbar helper for responsive pill bars */
+.xt-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.xt-no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
 /* Clean engineering scrollbars for dense tables and CAD viewports */
@@ -37,12 +197,12 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
+  background: rgba(148, 163, 184, 0.55);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
+  background: rgba(100, 116, 139, 0.8);
 }
 
 @media print {
@@ -54,6 +214,8 @@
   body {
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
+    background: #ffffff !important;
+    color: #000000 !important;
   }
 
   .no-print {

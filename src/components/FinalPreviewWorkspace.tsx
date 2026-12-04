@@ -375,7 +375,7 @@ export function FinalPreviewWorkspace({
           return (
             <div
               key={sheetIdx}
-              className="rdso-sheet-page bg-white border-2 border-slate-900 p-4 shadow-sm overflow-x-auto print:border print:p-2 print:shadow-none print:break-after-page"
+              className="rdso-sheet-page xt-print-paper bg-white border-2 border-slate-900 p-4 shadow-sm overflow-x-auto print:border print:p-2 print:shadow-none print:break-after-page"
             >
               <div className="min-w-[1120px] min-h-[780px] flex flex-col justify-between gap-3">
                 {/* TOP ~5% AREA: Station Metadata Box (Top-Left) + Centered Sheet Heading */}

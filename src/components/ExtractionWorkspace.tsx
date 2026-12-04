@@ -15,6 +15,8 @@ import {
 import { KAVACH_SPEC_TABLES } from '../spec/kavachSpecSchema';
 import { ComponentsWorkspace } from './ComponentsWorkspace';
 import { ValidationWorkspace } from './ValidationWorkspace';
+import { PrismPipeline3D } from './PrismPipeline3D';
+import { TrainMovementFlow } from './TrainMovementFlow';
 import type {
   ExtractionProgressStage,
   KavachTableId,
@@ -237,6 +239,10 @@ export function ExtractionWorkspace({
               </div>
             </div>
           )}
+
+          {/* 3D Prism Pipeline & Live Train Movement Flow */}
+          <PrismPipeline3D project={project} stages={stages} />
+          <TrainMovementFlow project={project} />
 
           {/* Live Processing Stages */}
           <div className="bg-white border border-slate-200 rounded-lg p-5">
