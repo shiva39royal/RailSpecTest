@@ -294,6 +294,7 @@ async function resolveCadDocumentOffline(
   isToc?: boolean;
   tocMetadata?: Partial<DocumentMetadata>;
   tocTables?: Record<KavachTableId, TableRowRecord[]>;
+  pdfMetadata?: Awaited<ReturnType<typeof getPdfPageMetadata>>;
 }> {
   if (drawing.format === 'PDF') {
     if (!filePath || !fs.existsSync(filePath)) {
@@ -314,6 +315,7 @@ async function resolveCadDocumentOffline(
       isToc: Boolean(pdfResult.isToc),
       tocMetadata: pdfResult.tocMetadata,
       tocTables: pdfResult.tocTables,
+      pdfMetadata: pdfResult.pdfMetadata,
     };
   }
 
@@ -329,7 +331,10 @@ async function resolveCadDocumentOffline(
     );
   }
   return {
-    cadData,
+    cadData: {
+      ...cadData,
+      textAnnotations: [...cadData.textAnnotations],
+    },
     sourceLabel: drawing.fileName,
     vectorSummary: `${cadData.totalEntityCount.toLocaleString()} CAD entities, ${cadData.layers.length} layers, & ${cadData.textAnnotations.length} text annotations`,
   };
@@ -530,8 +535,8 @@ export async function runDynamicExtraction(
             detResult = extractComponentsFromCad(cadData, sourceLabel, req.settings);
           }
         }
-      } catch {
-        // Graceful fallback: continue with existing CAD annotations if DWG OCR fails
+      } catch (err) {
+        console.warn('[DWG Raster OCR] Falling back to existing CAD annotations:', (err as Error)?.message || err);
       } finally {
         try { fs.unlinkSync(tmpIn); } catch { /* ignore */ }
         try { fs.unlinkSync(tmpOut); } catch { /* ignore */ }
@@ -662,14 +667,23 @@ export async function runDynamicExtraction(
                     tok.x <= shuntRc.maxX + Math.max(28, (shuntRc.maxX - shuntRc.minX) * 1.8) &&
                     tok.y >= shuntRc.minY - Math.max(22, (shuntRc.maxY - shuntRc.minY) * 1.8) &&
                     tok.y <= shuntRc.maxY + Math.max(22, (shuntRc.maxY - shuntRc.minY) * 1.8));
-                const nearMainReview = unlabeledCandidates.some(
-                  (mc) =>
-                    !mc.isShunt &&
-                    tok.x >= mc.minX - 24 &&
-                    tok.x <= mc.maxX + 24 &&
-                    tok.y >= mc.minY - 20 &&
-                    tok.y <= mc.maxY + 20
-                );
+                const nearMainReview =
+                  unlabeledCandidates.some(
+                    (mc) =>
+                      !mc.isShunt &&
+                      tok.x >= mc.minX - 24 &&
+                      tok.x <= mc.maxX + 24 &&
+                      tok.y >= mc.minY - 20 &&
+                      tok.y <= mc.maxY + 20
+                  ) ||
+                  detResult.components.some(
+                    (comp) =>
+                      comp.category === 'signal' &&
+                      !/shunt/i.test(comp.subType || '') &&
+                      comp.coordinates &&
+                      Math.hypot(comp.coordinates.x - tok.x, comp.coordinates.y - tok.y) <=
+                        (shuntRc ? Math.hypot(shuntRc.x - tok.x, shuntRc.y - tok.y) * 1.15 : 18)
+                  );
                 const finalTokText =
                   isShuntCrop && nearOwnShuntCrop && !nearMainReview && /^[1-9]\d?$/i.test(rawText)
                     ? `SH${rawText.toUpperCase()}`
@@ -690,8 +704,8 @@ export async function runDynamicExtraction(
               detResult = extractComponentsFromCad(cadData, sourceLabel, req.settings);
             }
           }
-        } catch {
-          // Graceful fallback: keep geometric signals if OCR is unavailable
+        } catch (err) {
+          console.warn('[Signal Label OCR] Falling back to existing signals:', (err as Error)?.message || err);
         } finally {
           try { fs.unlinkSync(tmpIn); } catch { /* ignore */ }
           try { fs.unlinkSync(tmpOut); } catch { /* ignore */ }
@@ -713,8 +727,12 @@ export async function runDynamicExtraction(
   const hints = detResult.metadataHints || {};
   const primaryTocMeta = resolvedDoc.tocMetadata || {};
   const pdfHeaderMeta =
-    req.drawing.format === 'PDF' && req.filePath && fs.existsSync(req.filePath)
-      ? await getPdfPageMetadata(req.filePath, targetPage)
+    req.drawing.format === 'PDF'
+      ? resolvedDoc.pdfMetadata && Object.values(resolvedDoc.pdfMetadata).some(Boolean)
+        ? resolvedDoc.pdfMetadata
+        : req.filePath && fs.existsSync(req.filePath)
+          ? await getPdfPageMetadata(req.filePath, targetPage)
+          : null
       : null;
 
   const pickStationName = (): string => {

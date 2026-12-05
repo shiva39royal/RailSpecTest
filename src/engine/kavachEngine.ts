@@ -39,6 +39,7 @@ const PRESERVED_TOPOLOGICAL_TYPES = new Set([
   'MAIN HOME WITHOUT JUNCTION ROUTE INDICATOR',
   'MAIN HOME WITH JUNCTION ROUTE',
   'MAIN HOME WITHOUT JUNCTION ROUTE',
+  'CALLING-ON HOME',
   'MAINLINE STARTER',
   'MAIN LINE STARTER',
   'LOOPLINE STARTER',
@@ -50,6 +51,18 @@ const PRESERVED_TOPOLOGICAL_TYPES = new Set([
   'ADVANCE STARTER',
   'AUTOMATIC SIGNAL',
   'SEMI-AUTOMATIC SIGNAL',
+  'SEMI-AUTOMATIC STOP SIGNAL',
+  'SEMI-AUTOMATIC GATE SIGNAL',
+  'SEMI-AUTOMATIC AUTO GATE SIGNAL',
+  'SEMI-AUTOMATIC CALLING-ON HOME',
+  'SEMI-AUTOMATIC HOME SIGNAL',
+  'GATE SIGNAL',
+  'GATE STOP SIGNAL',
+  'AUTO GATE SIGNAL',
+  'AUTOMATIC GATE SIGNAL',
+  'IB SIGNAL',
+  'INTERMEDIATE BLOCK SIGNAL',
+  'INTERMEDIATE BLOCK STOP SIGNAL',
   'CALLING-ON SIGNAL',
   'DISTANT',
   'INNER DISTANT',
@@ -79,26 +92,73 @@ export function classifySignalByStrictRules(
     };
   }
 
-  // Preserve topological classification already determined by Stage 4 (Home vs Mainline/Loopline/Adv Starter vs Automatic)
+  // Preserve topological classification already determined by Stage 4 (Home vs Mainline/Loopline/Adv Starter vs Automatic vs Gate vs IB vs Semi-Automatic)
   if (existingTrim && PRESERVED_TOPOLOGICAL_TYPES.has(existingUpper)) {
-    const isAuto = existingUpper.includes('AUTOMATIC') || String(existingSectionType || '').toUpperCase().includes('AUTOMATIC');
+    const isSemiAutoType = existingUpper.startsWith('SEMI-AUTOMATIC');
+    const isAuto =
+      (existingUpper.includes('AUTOMATIC') && !isSemiAutoType) ||
+      existingUpper.includes('AUTO GATE') ||
+      String(existingSectionType || '').toUpperCase().includes('AUTOMATIC');
     const isBlock =
       existingUpper === 'DISTANT' ||
       existingUpper === 'INNER DISTANT' ||
       existingUpper === 'IB DISTANT' ||
       existingUpper === 'IB INNER DISTANT' ||
-      existingUpper.includes('ADV');
+      existingUpper === 'IB SIGNAL' ||
+      existingUpper.includes('INTERMEDIATE BLOCK') ||
+      existingUpper.includes('ADV') ||
+      existingUpper.includes('GATE');
+    const preservedSection: 'Absolute Block' | 'Station Section' | 'Automatic Section' =
+      isSemiAutoType &&
+      (existingSectionType === 'Absolute Block' ||
+        existingSectionType === 'Station Section' ||
+        existingSectionType === 'Automatic Section')
+        ? existingSectionType
+        : isAuto
+          ? 'Automatic Section'
+          : isBlock
+            ? 'Absolute Block'
+            : 'Station Section';
     return {
       startsWithS,
       kind: existingUpper.includes('INNER DISTANT')
         ? 'inner_distant'
         : existingUpper.includes('DISTANT')
           ? 'distant'
-          : existingUpper.includes('CALLING')
+          : existingUpper === 'CALLING-ON SIGNAL'
             ? 'calling_on'
             : 'other',
-      sectionType: isAuto ? 'Automatic Section' : isBlock ? 'Absolute Block' : 'Station Section',
+      sectionType: preservedSection,
       signalType: existingTrim,
+      isLoopLine: loopLine,
+    };
+  }
+
+  // Intermediate Block & Gate Stop Signals before trailing D/ID checks
+  if (/^IB[-]?\d+[A-Z]?$/i.test(base) && !/ID$/i.test(base)) {
+    return {
+      startsWithS,
+      kind: 'other',
+      sectionType: 'Absolute Block',
+      signalType: 'IB Signal',
+      isLoopLine: loopLine,
+    };
+  }
+  if (/^AG[-]?\d+[A-Z]?$/i.test(base)) {
+    return {
+      startsWithS,
+      kind: 'other',
+      sectionType: 'Automatic Section',
+      signalType: 'Auto Gate Signal',
+      isLoopLine: loopLine,
+    };
+  }
+  if (/^(?:GS|G)[-]?\d+[A-Z]?$/i.test(base)) {
+    return {
+      startsWithS,
+      kind: 'other',
+      sectionType: 'Absolute Block',
+      signalType: 'Gate Stop Signal',
       isLoopLine: loopLine,
     };
   }
@@ -186,7 +246,14 @@ export function getSignalTypeChoicesForRow(entrySignal: string, line?: string): 
     'Mainline Starter',
     'Loopline Starter',
     'Advanced Starter',
+    'IB Signal',
+    'Gate Stop Signal',
+    'Auto Gate Signal',
     'Automatic Signal',
+    'Semi-Automatic Signal',
+    'Semi-Automatic Gate Signal',
+    'Semi-Automatic Auto Gate Signal',
+    'Semi-Automatic Calling-On Home',
   ];
 }
 

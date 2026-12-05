@@ -42,6 +42,7 @@ export interface PdfCadExtractionResult {
   isToc?: boolean;
   tocMetadata?: Partial<DocumentMetadata>;
   tocTables?: Record<KavachTableId, TableRowRecord[]>;
+  pdfMetadata?: PdfMetadataPreview;
 }
 
 type Matrix6 = [number, number, number, number, number, number];
@@ -150,6 +151,10 @@ async function getPdfPageDimensions(
 export function resolvePythonBinary(): string {
   const candidates = [
     process.env.PYTHON_PATH,
+    path.join(process.cwd(), '.venv', 'Scripts', 'python.exe'),
+    path.join(process.cwd(), '.venv', 'bin', 'python'),
+    path.resolve(__dirname, '..', '.venv', 'Scripts', 'python.exe'),
+    path.resolve(__dirname, '..', '.venv', 'bin', 'python'),
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python312', 'python.exe'),
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python311', 'python.exe'),
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python310', 'python.exe'),
@@ -202,7 +207,7 @@ export async function getPdfPageMetadata(
     const { stdout } = await execFileAsync(
       pythonBin,
       [workerScript, pdfPath, String(safePage), '--metadata'],
-      { timeout: 25000, maxBuffer: 1024 * 1024 }
+      { timeout: 45000, maxBuffer: 1024 * 1024 }
     );
     const parsed = JSON.parse(stdout.trim());
     return {

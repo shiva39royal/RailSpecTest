@@ -6,6 +6,7 @@ Only invoked when a detected real signal/shunt head has no nearby TEXT entity.
 Usage:
   python signalLabelOcr.py <inputJsonPath> <outputJsonPath>
 """
+import io
 import json
 import math
 import os
@@ -14,21 +15,39 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from PIL import Image, ImageDraw  # type: ignore[import-not-found]
 
 try:
-    import cv2  # type: ignore[import-not-found]
     import numpy as np  # type: ignore[import-not-found]
 except ImportError:
-    cv2 = None  # type: ignore[assignment]
     np = None  # type: ignore[assignment]
 
 try:
+    import cv2  # type: ignore[import-not-found]
+except ImportError:
+    cv2 = None  # type: ignore[assignment]
+
+try:
     from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
-    _rapid_ocr = RapidOCR(use_cls=False)
+    _rapid_ocr = RapidOCR(use_cls=False, intra_op_num_threads=2, inter_op_num_threads=1)
 except Exception:
+    RapidOCR = None  # type: ignore[assignment,misc]
     _rapid_ocr = None
+
+_OCR_WORKERS = 2
+_tls = threading.local()
+
+
+def get_rapid_ocr():
+    if _rapid_ocr is None or RapidOCR is None:
+        return None
+    inst = getattr(_tls, 'ocr', None)
+    if inst is None:
+        inst = RapidOCR(use_cls=False, intra_op_num_threads=2, inter_op_num_threads=1)
+        _tls.ocr = inst
+    return inst
 
 try:
     import pytesseract  # type: ignore[import-not-found]
@@ -334,30 +353,41 @@ def extract_cc_word_hits(img: Image.Image, allow_points_tcs: bool = False, char_
         return []
 
 
-def extract_clean_corridor_hits(img: Image.Image, allow_points_tcs: bool = False, char_scale: float = 8.0):
-    """Strip long horizontal/vertical rail lines when OpenCV is available,
+def extract_clean_corridor_hits(img: Image.Image, allow_points_tcs: bool = False, char_scale: float = 8.0, skip_tesseract: bool = False):
+    """Strip long horizontal/vertical rail lines when OpenCV or numpy is available,
     then run RapidOCR first and Tesseract TSV + glyph-box OCR when needed."""
     raw_hits = []
     clean_pil = img
-    if cv2 is not None and np is not None:
+    ink_pixels = 999
+    if np is not None:
         try:
-            gray = cv2.cvtColor(np.array(img.convert('RGB')), cv2.COLOR_RGB2GRAY)
-            _, bin_inv = cv2.threshold(gray, 190, 255, cv2.THRESH_BINARY_INV)
-            h_len = max(36, int(gray.shape[1] * 0.32))
-            horiz_k = cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1))
-            horiz_lines = cv2.morphologyEx(bin_inv, cv2.MORPH_OPEN, horiz_k)
-            cleaned_inv = cv2.subtract(bin_inv, horiz_lines)
-            if np.count_nonzero(cleaned_inv) >= 12:
-                clean_pil = Image.fromarray(255 - cleaned_inv)
+            gray = np.array(img.convert('L'))
+            bin_inv = gray < 190
+            if cv2 is not None:
+                h_len = max(36, int(gray.shape[1] * 0.32))
+                horiz_k = cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1))
+                horiz_lines = cv2.morphologyEx(bin_inv.astype(np.uint8) * 255, cv2.MORPH_OPEN, horiz_k) > 0
+                cleaned_inv = bin_inv & (~horiz_lines)
+            else:
+                # Pure numpy long horizontal rail line suppression (< 1ms)
+                row_counts = bin_inv.sum(axis=1)
+                horiz_rows = row_counts >= max(24, int(gray.shape[1] * 0.42))
+                cleaned_inv = bin_inv.copy()
+                if np.any(horiz_rows):
+                    cleaned_inv[horiz_rows, :] = False
+            ink_pixels = int(np.count_nonzero(cleaned_inv))
+            if ink_pixels >= 20:
+                clean_pil = Image.fromarray(np.where(cleaned_inv, 0, 255).astype(np.uint8))
             else:
                 return []
         except Exception:
             clean_pil = img
 
-    if _rapid_ocr is not None and np is not None:
+    rapid_inst = get_rapid_ocr()
+    if rapid_inst is not None and np is not None:
         try:
             arr = np.array(clean_pil.convert('RGB'))
-            res, _ = _rapid_ocr(arr)
+            res, _ = rapid_inst(arr)
             for box, txt, score in (res or []):
                 if score >= 0.42 and txt:
                     xs_b = [p[0] for p in box]
@@ -366,24 +396,22 @@ def extract_clean_corridor_hits(img: Image.Image, allow_points_tcs: bool = False
         except Exception:
             pass
 
-    has_main_sig_tok = any(
-        bool(re.match(r'^(?:S|GS|IB|ID|D)[-]?\d+|^[1-9]\d{3}(?:\([12]\))?$|^\d{1,3}(?:\/\d{1,3})?\s*(?:ID|D)$', t, re.IGNORECASE))
-        for rt in raw_hits
-        for t in parse_ocr_tokens(rt[0], False)
-    )
-    if not has_main_sig_tok:
-        if not raw_hits:
-            raw_hits.extend(ocr_image_tsv(clean_pil, psm=11))
-        has_main_after_11 = any(
+    if not skip_tesseract:
+        has_valid_tok = any(parse_ocr_tokens(rt[0], allow_points_tcs) for rt in raw_hits)
+        has_main_sig_tok = any(
             bool(re.match(r'^(?:S|GS|IB|ID|D)[-]?\d+|^[1-9]\d{3}(?:\([12]\))?$|^\d{1,3}(?:\/\d{1,3})?\s*(?:ID|D)$', t, re.IGNORECASE))
             for rt in raw_hits
             for t in parse_ocr_tokens(rt[0], False)
         )
-        if not has_main_after_11:
-            raw_hits.extend(ocr_image_tsv(clean_pil, psm=6))
-            raw_hits.extend(extract_cc_word_hits(img, allow_points_tcs=allow_points_tcs, char_scale=char_scale))
+        if (allow_points_tcs and not has_valid_tok) or (not allow_points_tcs and not has_main_sig_tok and (rapid_inst is None or ink_pixels >= 65)):
             if not raw_hits:
-                raw_hits.extend(ocr_image_tsv(img, psm=7))
+                raw_hits.extend(ocr_image_tsv(clean_pil, psm=11))
+            has_sig_after_11 = any(
+                parse_ocr_tokens(rt[0], allow_points_tcs)
+                for rt in raw_hits
+            )
+            if not has_sig_after_11 and not allow_points_tcs and ink_pixels >= 90 and len(raw_hits) <= 2:
+                raw_hits.extend(extract_cc_word_hits(img, allow_points_tcs=allow_points_tcs, char_scale=char_scale))
 
     # Baseline token merge for split IDs ("SO"+"3"->"S03", "101"+"ID"->"101 ID", "101/1"+"ID"->"101/1 ID", "5"+"A"->"5A")
     extra_merged = []
@@ -426,77 +454,175 @@ def extract_clean_corridor_hits(img: Image.Image, allow_points_tcs: bool = False
 def run_pdf_ocr(pdf_path: str, page_num: int, targets: list, bounds_w: float = 0.0, bounds_h: float = 0.0):
     doc = pymupdf.open(pdf_path)
     jobs = []
+    is_scanned_pdf = False
     try:
         page = doc[max(0, min(page_num - 1, len(doc) - 1))]
-        # Align PDF page rotation with the CAD coordinate frame used by extractPdfPageAsCadDocument
-        if bounds_w > 0 and bounds_h > 0 and (bounds_w > bounds_h) != (page.rect.width > page.rect.height):
-            best_rot = 90
-            best_score = -1
-            for rot in (90, 270):
-                page.set_rotation(rot)
-                rr = page.rect
-                sc = min(1.5, 1600.0 / max(rr.width, rr.height, 1.0))
-                p_img = page.get_pixmap(matrix=pymupdf.Matrix(sc, sc), alpha=False)
-                # PaddleOCR primary for orientation scoring, Tesseract TSV fallback
-                hits = []
-                if _rapid_ocr is not None and np is not None:
-                    try:
-                        arr_p = np.frombuffer(p_img.samples, dtype=np.uint8).reshape(p_img.height, p_img.width, p_img.n)
-                        if p_img.n == 4:
-                            arr_p = cv2.cvtColor(arr_p, cv2.COLOR_RGBA2RGB)
-                        res_p, _ = _rapid_ocr(arr_p)
-                        for box, txt, score in (res_p or []):
-                            if txt and float(score) >= 0.40:
-                                xs_b = [float(p[0]) for p in box]
-                                ys_b = [float(p[1]) for p in box]
-                                hits.append((txt.strip(), float(score) * 100.0, sum(xs_b) / 4.0, sum(ys_b) / 4.0))
-                    except Exception:
-                        pass
-                if not hits:
-                    pil_p = Image.frombytes('RGB', [p_img.width, p_img.height], p_img.samples)
-                    hits = ocr_image_tsv(pil_p, psm=11, whitelist='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-.')
-                score = sum(1 for t, cf, _, _ in hits if cf >= 55 and re.match(r'^[A-Z]{3,}$', t.upper()))
-                if score > best_score:
-                    best_score = score
-                    best_rot = rot
-            page.set_rotation(best_rot)
+        is_scanned_pdf = len(page.get_drawings()) < 30
+        scanned_imgs = page.get_images(full=True) if is_scanned_pdf else []
 
-        page_h = float(page.rect.height)
-        page_w = float(page.rect.width)
-        for t in targets:
-            tid = t['id']
-            cx = float(t['x'])
-            cy_cad = float(t['y'])
-            min_x = float(t.get('minX', cx - 6.0))
-            max_x = float(t.get('maxX', cx + 6.0))
-            min_y = float(t.get('minY', cy_cad - 4.0))
-            max_y = float(t.get('maxY', cy_cad + 4.0))
-            allow_pt_tc = bool(t.get('allowPointsTcs', False))
-            head_h = max(3.0, max_y - min_y)
-            head_w = max(3.0, max_x - min_x)
-            # Dynamic scale targeting crisp ~44px text height regardless of paper scale
-            scale_fac = max(4.5, min(10.5, 90.0 / max(head_h, 3.5)))
-            mat = pymupdf.Matrix(scale_fac, scale_fac)
-            pad_x = float(t.get('padX', max(18.0, head_h * 4.2, head_w * 0.8)))
-            corridor_h = max(18.0, head_h * 3.6)
-            x0 = max(0.0, min_x - pad_x)
-            x1 = min(page_w, max_x + pad_x)
-            cy_pdf_top = page_h - max_y
-            cy_pdf_bot = page_h - min_y
-            # 4 exterior non-overlapping corridors (North, South, West tip, East tip)
-            corridors = [
-                (x0, max(0.0, cy_pdf_top - corridor_h), x1, min(page_h, cy_pdf_top + 2.0)),
-                (x0, max(0.0, cy_pdf_bot - 2.0), x1, min(page_h, cy_pdf_bot + corridor_h)),
-                (max(0.0, min_x - pad_x * 1.4), max(0.0, cy_pdf_top - corridor_h * 0.45), max(0.0, min_x + 2.0), min(page_h, cy_pdf_bot + corridor_h * 0.45)),
-                (min(page_w, max_x - 2.0), max(0.0, cy_pdf_top - corridor_h * 0.45), min(page_w, max_x + pad_x * 1.4), min(page_h, cy_pdf_bot + corridor_h * 0.45)),
-            ]
-            for rx0, ry0, rx1, ry1 in corridors:
-                if rx1 - rx0 < 4.0 or ry1 - ry0 < 4.0:
-                    continue
-                clip = pymupdf.Rect(rx0, ry0, rx1, ry1)
-                pix = page.get_pixmap(matrix=mat, clip=clip, alpha=False)
-                img = Image.frombytes('RGB', [pix.width, pix.height], pix.samples)
-                jobs.append((tid, rx0, ry0, page_h, scale_fac, allow_pt_tc, img))
+        # Fast-path for single-image scanned PDFs: extract native embedded raster in ~0.02s instead of N slow MuPDF rotated get_pixmap calls
+        if is_scanned_pdf and len(scanned_imgs) == 1 and targets:
+            page_h = float(page.rect.height)
+            page_w = float(page.rect.width)
+            best_rot = 0
+            targets_fit_unrotated = (
+                len(targets) > 0
+                and all(
+                    0.0 <= float(t['x']) <= page_w + 5.0 and 0.0 <= float(t['y']) <= page_h + 5.0
+                    for t in targets[:min(6, len(targets))]
+                )
+            )
+            img_info = doc.extract_image(scanned_imgs[0][0])
+            full_img = Image.open(io.BytesIO(img_info['image'])).convert('RGB')
+            if not targets_fit_unrotated and bounds_w > 0 and bounds_h > 0 and (bounds_w > bounds_h) != (page_w > page_h):
+                # Test 90 vs 270 on a compact ~1100px thumbnail (~0.4s total) instead of full-res get_pixmap
+                thumb_sc = min(1.0, 900.0 / max(full_img.width, full_img.height, 1))
+                thumb_base = full_img.resize((max(64, int(full_img.width * thumb_sc)), max(64, int(full_img.height * thumb_sc))), Image.Resampling.BILINEAR)
+                best_rot = 90
+                best_score = -1
+                for rot, pil_op in ((270, Image.Transpose.ROTATE_90), (90, Image.Transpose.ROTATE_270)):
+                    t_img = thumb_base.transpose(pil_op)
+                    hits_t = []
+                    if _rapid_ocr is not None and np is not None:
+                        try:
+                            res_p, _ = _rapid_ocr(np.array(t_img))
+                            for _, txt, sc_p in (res_p or []):
+                                if txt and float(sc_p) >= 0.40:
+                                    hits_t.append((txt.strip(), float(sc_p) * 100.0))
+                        except Exception:
+                            pass
+                    if not hits_t:
+                        hits_t = [(rt[0], rt[1]) for rt in ocr_image_tsv(t_img, psm=11, whitelist='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-.')]
+                    score = sum(1 for txt, cf in hits_t if cf >= 55 and re.match(r'^[A-Z]{3,}$', txt.upper()))
+                    if score > best_score:
+                        best_score = score
+                        best_rot = rot
+                    if score >= 3:
+                        break
+                full_img = full_img.transpose(Image.Transpose.ROTATE_270 if best_rot == 90 else Image.Transpose.ROTATE_90)
+                page_w, page_h = page_h, page_w
+
+            sx = full_img.width / max(page_w, 1.0)
+            sy = full_img.height / max(page_h, 1.0)
+            for t in targets[:18]:
+                tid = t['id']
+                cx = float(t['x'])
+                cy_cad = float(t['y'])
+                min_x = float(t.get('minX', cx - 6.0))
+                max_x = float(t.get('maxX', cx + 6.0))
+                min_y = float(t.get('minY', cy_cad - 4.0))
+                max_y = float(t.get('maxY', cy_cad + 4.0))
+                allow_pt_tc = bool(t.get('allowPointsTcs', False))
+                head_h = max(0.8, max_y - min_y)
+                head_w = max(0.8, max_x - min_x)
+                pad_x = float(t.get('padX', max(5.0, min(42.0, head_h * 4.2, head_w * 0.9))))
+                corridor_h = max(4.5, min(42.0, head_h * 3.4))
+                x0 = max(0.0, min_x - pad_x)
+                x1 = min(page_w, max_x + pad_x)
+                cy_pdf_top = page_h - max_y
+                cy_pdf_bot = page_h - min_y
+                ns_overlap = min(0.35, head_h * 0.10)
+                ew_overlap = min(0.25, head_h * 0.06)
+                corridors = [
+                    (x0, max(0.0, cy_pdf_top - corridor_h), x1, min(page_h, cy_pdf_top + ns_overlap)),
+                    (x0, max(0.0, cy_pdf_bot - ns_overlap), x1, min(page_h, cy_pdf_bot + corridor_h)),
+                    (max(0.0, min_x - pad_x * 1.4), max(0.0, cy_pdf_top - corridor_h * 0.45), max(0.0, min_x + ew_overlap), min(page_h, cy_pdf_bot + corridor_h * 0.45)),
+                    (min(page_w, max_x - ew_overlap), max(0.0, cy_pdf_top - corridor_h * 0.45), min(page_w, max_x + pad_x * 1.4), min(page_h, cy_pdf_bot + corridor_h * 0.45)),
+                ]
+                for c_idx, (rx0, ry0, rx1, ry1) in enumerate(corridors):
+                    if rx1 - rx0 < 4.0 or ry1 - ry0 < 4.0:
+                        continue
+                    px0 = max(0, int(rx0 * sx))
+                    py0 = max(0, int(ry0 * sy))
+                    px1 = min(full_img.width, int(math.ceil(rx1 * sx)))
+                    py1 = min(full_img.height, int(math.ceil(ry1 * sy)))
+                    if px1 - px0 < 4 or py1 - py0 < 4:
+                        continue
+                    sub = full_img.crop((px0, py0, px1, py1))
+                    jobs.append((tid, rx0, ry0, page_h, (sx + sy) * 0.5, allow_pt_tc, sub, c_idx >= 2))
+        else:
+            # Only rotate page if target coordinates do not already fit inside the current unrotated page rect
+            targets_fit_unrotated = (
+                len(targets) > 0
+                and all(
+                    0.0 <= float(t['x']) <= page.rect.width + 5.0 and 0.0 <= float(t['y']) <= page.rect.height + 5.0
+                    for t in targets[:min(6, len(targets))]
+                )
+            )
+            if not targets_fit_unrotated and bounds_w > 0 and bounds_h > 0 and (bounds_w > bounds_h) != (page.rect.width > page.rect.height):
+                best_rot = 90
+                best_score = -1
+                for rot in (90, 270):
+                    page.set_rotation(rot)
+                    rr = page.rect
+                    sc = min(1.5, 1600.0 / max(rr.width, rr.height, 1.0))
+                    p_img = page.get_pixmap(matrix=pymupdf.Matrix(sc, sc), alpha=False)
+                    # PaddleOCR primary for orientation scoring, Tesseract TSV fallback
+                    hits = []
+                    if _rapid_ocr is not None and np is not None:
+                        try:
+                            arr_p = np.frombuffer(p_img.samples, dtype=np.uint8).reshape(p_img.height, p_img.width, p_img.n)
+                            if p_img.n == 4:
+                                arr_p = cv2.cvtColor(arr_p, cv2.COLOR_RGBA2RGB)
+                            res_p, _ = _rapid_ocr(arr_p)
+                            for box, txt, score in (res_p or []):
+                                if txt and float(score) >= 0.40:
+                                    xs_b = [float(p[0]) for p in box]
+                                    ys_b = [float(p[1]) for p in box]
+                                    hits.append((txt.strip(), float(score) * 100.0, sum(xs_b) / 4.0, sum(ys_b) / 4.0))
+                        except Exception:
+                            pass
+                    if not hits:
+                        pil_p = Image.frombytes('RGB', [p_img.width, p_img.height], p_img.samples)
+                        hits = ocr_image_tsv(pil_p, psm=11, whitelist='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-.')
+                    score = sum(1 for t, cf, _, _ in hits if cf >= 55 and re.match(r'^[A-Z]{3,}$', t.upper()))
+                    if score > best_score:
+                        best_score = score
+                        best_rot = rot
+                page.set_rotation(best_rot)
+
+            page_h = float(page.rect.height)
+            page_w = float(page.rect.width)
+            if is_scanned_pdf and len(targets) > 28:
+                targets = targets[:28]
+
+            for t in targets:
+                tid = t['id']
+                cx = float(t['x'])
+                cy_cad = float(t['y'])
+                min_x = float(t.get('minX', cx - 6.0))
+                max_x = float(t.get('maxX', cx + 6.0))
+                min_y = float(t.get('minY', cy_cad - 4.0))
+                max_y = float(t.get('maxY', cy_cad + 4.0))
+                allow_pt_tc = bool(t.get('allowPointsTcs', False))
+                head_h = max(0.8, max_y - min_y)
+                head_w = max(0.8, max_x - min_x)
+                # Vector CAD sheets need crisp high zoom (~96/head_h, up to 64pt corridors) so SHX labels are never clipped
+                scale_fac = max(3.0, min(20.0, 64.0 / max(head_h, 1.4))) if is_scanned_pdf else max(4.5, min(22.0, 96.0 / max(head_h, 1.4)))
+                mat = pymupdf.Matrix(scale_fac, scale_fac)
+                cap_span = 42.0 if is_scanned_pdf else 64.0
+                pad_x = float(t.get('padX', max(5.0, min(cap_span, head_h * 4.5, head_w * 0.9))))
+                corridor_h = max(4.5, min(cap_span, head_h * 3.8))
+                x0 = max(0.0, min_x - pad_x)
+                x1 = min(page_w, max_x + pad_x)
+                cy_pdf_top = page_h - max_y
+                cy_pdf_bot = page_h - min_y
+                # 4 exterior non-overlapping corridors (North, South, West tip, East tip); keep E/W clear of adjacent lamp rings
+                ns_overlap = min(2.0, head_h * 0.45)
+                ew_overlap = min(0.25, head_h * 0.06)
+                corridors = [
+                    (x0, max(0.0, cy_pdf_top - corridor_h), x1, min(page_h, cy_pdf_top + ns_overlap)),
+                    (x0, max(0.0, cy_pdf_bot - ns_overlap), x1, min(page_h, cy_pdf_bot + corridor_h)),
+                    (max(0.0, min_x - pad_x * 1.4), max(0.0, cy_pdf_top - corridor_h * 0.45), max(0.0, min_x + ew_overlap), min(page_h, cy_pdf_bot + corridor_h * 0.45)),
+                    (min(page_w, max_x - ew_overlap), max(0.0, cy_pdf_top - corridor_h * 0.45), min(page_w, max_x + pad_x * 1.4), min(page_h, cy_pdf_bot + corridor_h * 0.45)),
+                ]
+                for c_idx, (rx0, ry0, rx1, ry1) in enumerate(corridors):
+                    if rx1 - rx0 < 4.0 or ry1 - ry0 < 4.0:
+                        continue
+                    clip = pymupdf.Rect(rx0, ry0, rx1, ry1)
+                    pix = page.get_pixmap(matrix=mat, clip=clip, alpha=False)
+                    img = Image.frombytes('RGB', [pix.width, pix.height], pix.samples)
+                    jobs.append((tid, rx0, ry0, page_h, scale_fac, allow_pt_tc, img, c_idx >= 2))
     finally:
         doc.close()
 
@@ -505,8 +631,8 @@ def run_pdf_ocr(pdf_path: str, page_num: int, targets: list, bounds_w: float = 0
         return results
 
     def process_pdf_job(job):
-        tid, rx0, ry0, page_h, sc, allow_pt_tc, img = job
-        toks = extract_clean_corridor_hits(img, allow_points_tcs=allow_pt_tc, char_scale=sc)
+        tid, rx0, ry0, page_h, sc, allow_pt_tc, img, _is_ew = job
+        toks = extract_clean_corridor_hits(img, allow_points_tcs=allow_pt_tc, char_scale=sc, skip_tesseract=True)
         mapped = []
         for tok, conf, px, py in toks:
             wx = round(rx0 + px / sc, 2)
@@ -525,14 +651,77 @@ def run_pdf_ocr(pdf_path: str, page_num: int, targets: list, bounds_w: float = 0
             elif conf > existing.get('confidence', 0):
                 existing['confidence'] = round(conf, 1)
 
-    if _rapid_ocr is not None:
-        for job in jobs:
-            tid, mapped = process_pdf_job(job)
-            consume_pdf_result(tid, mapped)
+    if get_rapid_ocr() is not None:
+        max_w = _OCR_WORKERS
+        with ThreadPoolExecutor(max_workers=max_w) as executor:
+            if is_scanned_pdf and len(jobs) > 24:
+                # Pass 1: North & South exterior corridors first; skip E/W for already-labeled targets
+                ns_jobs = [j for j in jobs if not j[7]]
+                for tid, mapped in executor.map(process_pdf_job, ns_jobs):
+                    consume_pdf_result(tid, mapped)
+                ew_jobs = [j for j in jobs if j[7] and j[0] not in results]
+                if ew_jobs:
+                    for tid, mapped in executor.map(process_pdf_job, ew_jobs):
+                        consume_pdf_result(tid, mapped)
+            else:
+                for tid, mapped in executor.map(process_pdf_job, jobs):
+                    consume_pdf_result(tid, mapped)
+        tess_cap = 0 if (is_scanned_pdf and get_rapid_ocr() is not None) else (16 if is_scanned_pdf else 120)
+        jobs_for_tess = [j for j in jobs if j[0] not in results][:tess_cap]
+        if not jobs_for_tess:
+            return results
     else:
-        with ThreadPoolExecutor(max_workers=6) as executor:
-            for tid, mapped in executor.map(process_pdf_job, jobs):
-                consume_pdf_result(tid, mapped)
+        jobs_for_tess = jobs
+
+    # Fast batched collage TSV fallback ONLY for targets that received zero RapidOCR hits (at most 1 subprocess per 20 crops)
+    def prepare_clean_crop(img_in: Image.Image) -> Image.Image:
+        if np is not None:
+            try:
+                gray = np.array(img_in.convert('L'))
+                bin_inv = gray < 190
+                row_counts = bin_inv.sum(axis=1)
+                horiz_rows = row_counts >= max(24, int(gray.shape[1] * 0.42))
+                if np.any(horiz_rows):
+                    bin_inv = bin_inv.copy()
+                    bin_inv[horiz_rows, :] = False
+                if int(np.count_nonzero(bin_inv)) < 20:
+                    return Image.new('L', (img_in.width, img_in.height), 255)
+                return Image.fromarray(np.where(bin_inv, 0, 255).astype(np.uint8))
+            except Exception:
+                pass
+        return img_in.convert('L')
+
+    batch_size = 20
+    for b_start in range(0, len(jobs_for_tess), batch_size):
+        batch = jobs_for_tess[b_start:b_start + batch_size]
+        prepared = [(job, prepare_clean_crop(job[6])) for job in batch]
+        cols = 4
+        rows = (len(prepared) + cols - 1) // cols
+        cell_w = max(im.width for _, im in prepared) + 40
+        cell_h = max(im.height for _, im in prepared) + 40
+        sheet = Image.new('L', (cols * cell_w, rows * cell_h), 255)
+        cell_meta = []
+        for idx, ((tid, rx0, ry0, page_h, sc, allow_pt_tc, _, _is_ew), im) in enumerate(prepared):
+            rr, cc = divmod(idx, cols)
+            ox = cc * cell_w + 20
+            oy = rr * cell_h + 20
+            sheet.paste(im, (ox, oy))
+            cell_meta.append((tid, rx0, ry0, page_h, sc, allow_pt_tc, ox, oy, ox + im.width, oy + im.height))
+        for raw, cf, tx, ty in ocr_image_tsv(sheet, psm=11):
+            for (tid, rx0, ry0, page_h, sc, allow_pt_tc, x0_c, y0_c, x1_c, y1_c) in cell_meta:
+                if x0_c <= tx <= x1_c and y0_c <= ty <= y1_c:
+                    wx = round(rx0 + (tx - x0_c) / sc, 2)
+                    wy = round(page_h - (ry0 + (ty - y0_c) / sc), 2)
+                    mapped = []
+                    for tok in parse_ocr_tokens(raw, allow_pt_tc):
+                        if re.match(r'^\d+A$', tok, re.IGNORECASE) and cf < 32:
+                            continue
+                        if re.match(r'^(?:C\d|D\d[A-Z]?)$', tok, re.IGNORECASE) and cf < 45:
+                            continue
+                        mapped.append((tok, cf, wx, wy))
+                    if mapped:
+                        consume_pdf_result(tid, mapped)
+                    break
     return results
 
 
@@ -595,10 +784,11 @@ def run_dwg_ocr(targets: list):
     def process_job(job):
         tid, bx0, by1, sc, allow_pt_tc, img = job
         mapped = []
-        if _rapid_ocr is not None and np is not None:
+        rapid_inst = get_rapid_ocr()
+        if rapid_inst is not None and np is not None:
             try:
                 arr = np.array(img.convert('RGB'))
-                res, _ = _rapid_ocr(arr)
+                res, _ = rapid_inst(arr)
                 for box, raw_w, score_w in (res or []):
                     if raw_w and float(score_w) >= 0.35:
                         xs_b = [float(p[0]) for p in box]
@@ -624,25 +814,15 @@ def run_dwg_ocr(targets: list):
     if not jobs:
         return results
 
-    if _rapid_ocr is not None:
-        # Sequential RapidOCR calls prevent CPU ONNXRuntime thread contention
-        for job in jobs:
-            tid, mapped = process_job(job)
+    max_w = _OCR_WORKERS if _rapid_ocr is not None else 6
+    with ThreadPoolExecutor(max_workers=max_w) as executor:
+        for tid, mapped in executor.map(process_job, jobs):
             if not mapped:
                 continue
             bucket = results.setdefault(tid, [])
             for tok, cf, wx, wy in mapped:
                 if not any(ft['text'] == tok and math.hypot(ft['x'] - wx, ft['y'] - wy) < 12.0 for ft in bucket):
                     bucket.append({'text': tok, 'x': wx, 'y': wy, 'confidence': round(cf, 1)})
-    else:
-        with ThreadPoolExecutor(max_workers=6) as executor:
-            for tid, mapped in executor.map(process_job, jobs):
-                if not mapped:
-                    continue
-                bucket = results.setdefault(tid, [])
-                for tok, cf, wx, wy in mapped:
-                    if not any(ft['text'] == tok and math.hypot(ft['x'] - wx, ft['y'] - wy) < 12.0 for ft in bucket):
-                        bucket.append({'text': tok, 'x': wx, 'y': wy, 'confidence': round(cf, 1)})
     return results
 
 

@@ -251,6 +251,7 @@ export function runStage4RoutingAndTables(
       absoluteLocationMeters: s.footTag?.absMeters,
       layer: s.layer,
       pageOrLayout: 'Model Space',
+      coordinates: { x: s.x, y: s.y },
       properties: {
         signalType: s.signalType,
         sectionType: s.sectionType,
@@ -988,9 +989,14 @@ export function runStage4RoutingAndTables(
     if (dyRails < gap * 0.42 || dyRails > Math.max(gap * 3.8, yBandTol * 4.5)) return null;
 
     const dirSign = entry.facing === 'RIGHT' ? 1 : -1;
+    const entryAnchorX = entry.footTag
+      ? dirSign > 0
+        ? Math.min(entry.x, entry.footTag.x)
+        : Math.max(entry.x, entry.footTag.x)
+      : entry.x;
     const minEntryFwdSlack = Math.max(3 * localScale, 3.0);
-    const xMin = Math.min(entry.x, cand.x) - 10 * scaleFactor;
-    const xMax = Math.max(entry.x, cand.x) + 10 * scaleFactor;
+    const xMin = Math.min(entryAnchorX, cand.x) - 10 * scaleFactor;
+    const xMax = Math.max(entryAnchorX, cand.x) + 10 * scaleFactor;
 
     const corridorDiags = turnoutJunctions
       .filter((tj) => {
@@ -1039,7 +1045,10 @@ export function runStage4RoutingAndTables(
     };
 
     // 1. Contiguous forward diagonal turnout chain spanning yLow <-> yHigh in travel order
-    const maxClusterStepX = Math.max(45 * localScale, gap * 1.45);
+    const maxClusterStepX =
+      dyRails > gap * 1.48
+        ? Math.max(95 * localScale, gap * 3.6)
+        : Math.max(45 * localScale, gap * 1.45);
     const verifyOrderedLadder = (fwdDiags: typeof corridorDiags): boolean => {
       if (dyRails <= gap * 1.48) return true;
       const ordered = [...fwdDiags].sort((a, b) => dirSign * (a.mx - b.mx));
@@ -1111,7 +1120,7 @@ export function runStage4RoutingAndTables(
         }
         const { entryBridgeX, exitBridgeX } = extractDiagBridgeXs(fwdClusterDiags);
         if (
-          dirSign * (entryBridgeX - entry.x) < -minEntryFwdSlack ||
+          dirSign * (entryBridgeX - entryAnchorX) < -minEntryFwdSlack ||
           dirSign * (cand.x - exitBridgeX) < -minEntryFwdSlack ||
           dirSign * (exitBridgeX - entryBridgeX) < -gap * 0.15
         ) {
@@ -1152,7 +1161,7 @@ export function runStage4RoutingAndTables(
             if (fwdBetween.length === 0) continue;
             const { entryBridgeX, exitBridgeX } = extractDiagBridgeXs(fwdBetween);
             if (
-              dirSign * (entryBridgeX - entry.x) < -minEntryFwdSlack ||
+              dirSign * (entryBridgeX - entryAnchorX) < -minEntryFwdSlack ||
               dirSign * (cand.x - exitBridgeX) < -minEntryFwdSlack ||
               dirSign * (exitBridgeX - entryBridgeX) < -gap * 0.15
             ) {
@@ -1168,7 +1177,7 @@ export function runStage4RoutingAndTables(
           const ptNearA = Math.abs(pa.y - yA) <= Math.abs(pb.y - yA) ? pa : pb;
           const ptNearB = ptNearA === pa ? pb : pa;
           if (
-            dirSign * (ptNearA.x - entry.x) < -gap * 0.45 ||
+            dirSign * (ptNearA.x - entryAnchorX) < -gap * 0.45 ||
             dirSign * (cand.x - ptNearB.x) < -gap * 0.45 ||
             dirSign * (ptNearB.x - ptNearA.x) < -gap * 0.65
           ) {
@@ -1189,7 +1198,7 @@ export function runStage4RoutingAndTables(
       const sameCorridorSystem = entry.line.includes('MMTS') === cand.line.includes('MMTS');
       for (const p of corridorPoints) {
         if (p.y < yLow - gap * 0.48 || p.y > yHigh + gap * 0.48) continue;
-        if (dirSign * (p.x - entry.x) < -minEntryFwdSlack || dirSign * (cand.x - p.x) < -minEntryFwdSlack) continue;
+        if (dirSign * (p.x - entryAnchorX) < -minEntryFwdSlack || dirSign * (cand.x - p.x) < -minEntryFwdSlack) continue;
         const nearbyDiags = corridorDiags.filter((d) => {
           if (Math.abs(d.mx - p.x) > Math.max(110 * localScale, gap * 2.6)) return false;
           const dMin = Math.min(d.y1, d.y2);
@@ -1207,7 +1216,7 @@ export function runStage4RoutingAndTables(
             ? extractDiagBridgeXs(fwdNearbyDiags)
             : { entryBridgeX: p.x, exitBridgeX: p.x };
           if (
-            dirSign * (xs.entryBridgeX - entry.x) < -minEntryFwdSlack ||
+            dirSign * (xs.entryBridgeX - entryAnchorX) < -minEntryFwdSlack ||
             dirSign * (cand.x - xs.exitBridgeX) < -minEntryFwdSlack
           ) {
             continue;
@@ -1302,7 +1311,8 @@ export function runStage4RoutingAndTables(
             ? railA.maxX < Math.max(cand.x, yardMaxX - 18 * localScale)
             : railA.minX > Math.min(cand.x, yardMinX + 18 * localScale)
           : false;
-        if (isLoopEntry || railTerminatesAhead) {
+        const allowConverge = isLoopEntry || railTerminatesAhead || bridge.strongGeomAndPoint;
+        if (allowConverge && cand.signalType !== 'Distant' && cand.signalType !== 'Inner Distant') {
           convergingPairs.push({ cand, bridge });
         }
       }
@@ -1322,7 +1332,8 @@ export function runStage4RoutingAndTables(
       // Diverging / crossover routes across connected rails via Turnout / Point bridge (nearest post per target rail)
       const bestByTargetRail = new Map<string, { cand: DetectedSignal; bridge: TurnoutBridge; distX: number }>();
       for (const cand of nonCallingSignals) {
-        if (cand.id === entry.id || cand.isDotted || cand.sectionType !== 'Station Section') continue;
+        if (cand.id === entry.id || cand.isDotted) continue;
+        if (cand.signalType === 'Distant' || cand.signalType === 'Inner Distant') continue;
         if (entry.postGroupId && cand.postGroupId && cand.postGroupId === entry.postGroupId) continue;
         if (isSameLogicalRail(entry, cand)) continue;
         if (cand.facing !== entry.facing) continue;
@@ -1419,6 +1430,28 @@ export function runStage4RoutingAndTables(
       s.sectionType = 'Station Section';
       continue;
     }
+    if (s.isSemiAuto) {
+      if (s.stemMarker === 'AG') s.signalType = 'Semi-Automatic Auto Gate Signal';
+      else if (s.isGateSignal) s.signalType = 'Semi-Automatic Gate Signal';
+      else if (s.callingOnLabel && !s.signalType.includes('Calling-On')) {
+        s.signalType = 'Semi-Automatic Calling-On Home';
+      }
+      continue;
+    }
+    if (s.stemMarker === 'AG') {
+      s.signalType = 'Auto Gate Signal';
+      s.sectionType = 'Automatic Section';
+      continue;
+    }
+    if (s.isGateSignal) {
+      s.signalType = 'Gate Stop Signal';
+      s.sectionType = 'Absolute Block';
+      continue;
+    }
+    if (s.isIbSignal) {
+      s.sectionType = 'Absolute Block';
+      continue;
+    }
     if (s.isAutomaticMarker) {
       s.signalType = 'Automatic Signal';
       s.sectionType = 'Automatic Section';
@@ -1430,7 +1463,12 @@ export function runStage4RoutingAndTables(
     }
     const outRoutes = routesByEntryId.get(s.id) || [];
     const inRoutes = incomingByExitId.get(s.id) || [];
-    const exitsToBlock = outRoutes.some((r) => r.exit.sectionType === 'Absolute Block' || r.exit.isDotted);
+    const exitsToBlock = outRoutes.some(
+      (r) =>
+        r.exit.isDotted ||
+        r.exit.signalType === 'Distant' ||
+        r.exit.signalType === 'Inner Distant'
+    );
     const hasApproachIn = inRoutes.some((r) => r.entry.signalType === 'Distant' || r.entry.signalType === 'Inner Distant');
     const isLoopLine = s.line.toUpperCase().includes('LOOP') || s.line.toUpperCase().includes('MMTS LINE');
     const hasDivergingOut = !isLoopLine && (outRoutes.length >= 2 || outRoutes.some((r) => r.isCrossoverOrLoopTurnout));

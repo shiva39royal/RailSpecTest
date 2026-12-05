@@ -48,17 +48,24 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
   void cadHeight;
   const claimedNonSignalTextIds = new Set<string>();
 
-  const isPairedSwitchLabel = (label: string, x: number, y: number, selfId: string): boolean =>
-    /^\d{1,2}[A-Z]?$/i.test(label) &&
-    textGrid.queryRadius(x, y, 60 * Math.max(localScale, 0.7)).some(
-      (other) =>
-        other.id !== selfId &&
-        other.clean.toUpperCase() === label.toUpperCase() &&
-        Math.abs(other.x - x) >= 5 * localScale &&
-        Math.abs(other.x - x) <= 55 * Math.max(localScale, 0.7) &&
-        Math.abs(other.y - y) >= 2 &&
-        Math.abs(other.y - y) <= 30 * Math.max(localScale, 0.7)
+  const isPairedSwitchLabel = (label: string, x: number, y: number, selfId: string): boolean => {
+    const swGap = Math.max(s1.localGapY(x, y), 12 * localScale);
+    const maxDx = Math.max(32 * localScale, swGap * 1.85);
+    const minDx = Math.max(2.5 * localScale, medianLampR * 1.8);
+    const maxDy = Math.max(18 * localScale, swGap * 1.45);
+    return (
+      /^\d{1,2}[A-Z]?$/i.test(label) &&
+      textGrid.queryRadius(x, y, Math.max(maxDx, maxDy) * 1.1).some(
+        (other) =>
+          other.id !== selfId &&
+          other.clean.toUpperCase() === label.toUpperCase() &&
+          Math.abs(other.x - x) >= minDx &&
+          Math.abs(other.x - x) <= maxDx &&
+          Math.abs(other.y - y) >= Math.max(1.2 * localScale, medianLampR * 0.8) &&
+          Math.abs(other.y - y) <= maxDy
+      )
     );
+  };
 
   // -------------------------------------------------------------------------
   // 2A. RFID Tags + Triangle Facing + Role Code + Chainage + A-Tag LOC.1/LOC.2
@@ -138,33 +145,6 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
     if (seenRfid.has(dedupKey)) continue;
     seenRfid.add(dedupKey);
 
-    let roleCode: DetectedRfidTag['roleCode'] = 'U';
-    let bestRoleScore = Infinity;
-    let bestRoleCand: AnnotatedText | null = null;
-    const roleDx = Math.max(16 * localScale, medianLampR * 12);
-    const roleDy = maxTriDy;
-    for (const cand of textGrid.queryBox(t.x - roleDx, t.y - roleDy, t.x + roleDx, t.y + roleDy)) {
-      let normRole = cand.clean.trim().toUpperCase();
-      if (normRole === 'SE' || normRole === '5') normRole = 'S';
-      else if (normRole === 'IN' || normRole === 'NL') normRole = 'N';
-      else if (normRole === 'TI') normRole = 'T';
-      if (!/^[SNTGLAX]$/i.test(normRole)) continue;
-      const dx = Math.abs(cand.x - t.x);
-      const dy = Math.abs(cand.y - t.y);
-      if (dx > roleDx || dy > roleDy) continue;
-      const dist = Math.hypot(dx, dy * 2.2);
-      const isOcr = cand.layer === 'OCR_TEXT' || cand.layer === 'SIG_OCR';
-      const code = normRole as DetectedRfidTag['roleCode'];
-      const effectiveScore = dist + (isOcr ? 6 * localScale : 0) - (code === 'S' ? 2 * localScale : 0);
-      if (effectiveScore < bestRoleScore) {
-        bestRoleScore = effectiveScore;
-        roleCode = code;
-        bestRoleCand = cand;
-      }
-    }
-    void searchRadius;
-    if (bestRoleCand) claimedNonSignalTextIds.add(bestRoleCand.id);
-
     const approxHostRail = findHostRail(t.x, t.y, t.blockSource);
     let bestTri = preMatchedTri;
     let bestTriScore = Infinity;
@@ -173,11 +153,7 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
         const dx = Math.abs(tri.cx - t.x);
         const dy = Math.abs(tri.cy - t.y);
         if (dy > maxTriDy || dx > maxTriDx) continue;
-        // Turnout [T] boxes lack directional triangles — only accept a full-sized centered triangle not owned elsewhere
         const subSizePen = dominantTriSize > 0 && tri.size < dominantTriSize * 0.62 ? 60 * localScale : 0;
-        if (roleCode === 'T') {
-          if (subSizePen > 0 || dx > Math.max(8 * localScale, medianLampR * 5)) continue;
-        }
         const railDy = approxHostRail ? Math.abs(tri.cy - approxHostRail.y) : dy;
         const crossRailPen =
           approxHostRail && railDy > Math.max(4 * localScale, tagGapY * 0.35) ? 45 * localScale : 0;
@@ -197,15 +173,54 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
       }
     }
 
-    if (roleCode === 'U' && bestTri) {
-      for (const cand of textGrid.queryRadius(bestTri.cx, bestTri.cy, Math.max(12 * localScale, medianLampR * 8))) {
-        if (/^[SNTGLAX]$/i.test(cand.clean)) {
-          roleCode = cand.clean.toUpperCase() as DetectedRfidTag['roleCode'];
-          claimedNonSignalTextIds.add(cand.id);
-          break;
+    // Resolve RFID role letter (S, N, T, G, L, A, X) anchored on the matched triangle first (falls back to tag box)
+    let roleCode: DetectedRfidTag['roleCode'] = 'U';
+    let bestRoleScore = Infinity;
+    let bestRoleCand: AnnotatedText | null = null;
+    const triAnchorX = bestTri ? bestTri.cx : t.x;
+    const triAnchorY = bestTri ? bestTri.cy : t.y;
+    const roleDx = bestTri ? Math.max(bestTri.size * 1.8, 12 * localScale, medianLampR * 6) : Math.max(16 * localScale, medianLampR * 12);
+    const roleDy = bestTri ? Math.max(bestTri.size * 1.6, 8 * localScale, tagGapY * 0.32) : maxTriDy;
+    for (const cand of textGrid.queryBox(triAnchorX - roleDx, triAnchorY - roleDy, triAnchorX + roleDx, triAnchorY + roleDy)) {
+      let normRole = cand.clean.trim().toUpperCase();
+      if (normRole === 'SE' || normRole === '5') normRole = 'S';
+      else if (normRole === 'IN' || normRole === 'NL') normRole = 'N';
+      else if (normRole === 'TI') normRole = 'T';
+      if (!/^[SNTGLAX]$/i.test(normRole)) continue;
+      const dx = Math.abs(cand.x - triAnchorX);
+      const dy = Math.abs(cand.y - triAnchorY);
+      if (dx > roleDx || dy > roleDy) continue;
+      const dist = Math.hypot(dx, dy * 1.8);
+      const isOcr = cand.layer === 'OCR_TEXT' || cand.layer === 'SIG_OCR';
+      const code = normRole as DetectedRfidTag['roleCode'];
+      const effectiveScore = dist + (isOcr ? 4 * localScale : 0);
+      if (effectiveScore < bestRoleScore) {
+        bestRoleScore = effectiveScore;
+        roleCode = code;
+        bestRoleCand = cand;
+      }
+    }
+    if (!bestRoleCand && bestTri) {
+      const boxDx = Math.max(16 * localScale, medianLampR * 10);
+      for (const cand of textGrid.queryBox(t.x - boxDx, t.y - maxTriDy, t.x + boxDx, t.y + maxTriDy)) {
+        const normRole = cand.clean.trim().toUpperCase();
+        if (!/^[SNTGLAX]$/i.test(normRole)) continue;
+        const d = Math.hypot(cand.x - t.x, (cand.y - t.y) * 1.8);
+        if (d < bestRoleScore) {
+          bestRoleScore = d;
+          roleCode = normRole as DetectedRfidTag['roleCode'];
+          bestRoleCand = cand;
         }
       }
     }
+    void searchRadius;
+    if (bestRoleCand) claimedNonSignalTextIds.add(bestRoleCand.id);
+
+    // Turnout [T] boxes lack directional triangles — clear spurious small or off-center triangles if role is T
+    if (roleCode === 'T' && bestTri && Math.abs(bestTri.cx - t.x) > Math.max(8 * localScale, medianLampR * 5)) {
+      bestTri = null;
+    }
+
     if (roleCode === 'U' && bestTri?.blockSource) {
       const bm = bestTri.blockSource.match(/RFID\s*-\s*([SNTGLAX])\b/i);
       if (bm) roleCode = bm[1].toUpperCase() as DetectedRfidTag['roleCode'];
@@ -304,6 +319,22 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
     });
   }
 
+  // Drop clipped OCR prefix duplicate RFID tags (e.g. "R-6" co-located beside "R-678", "R-7" beside "R-716")
+  const prefixTol = Math.max(12 * scaleFactor, medianLampR * 5);
+  for (let i = rfidTags.length - 1; i >= 0; i--) {
+    const cur = rfidTags[i];
+    const hasSuper = rfidTags.some(
+      (other, j) =>
+        j !== i &&
+        other.label.length > cur.label.length &&
+        other.label.startsWith(cur.label) &&
+        Math.hypot(other.x - cur.x, other.y - cur.y) <= prefixTol
+    );
+    if (hasSuper) {
+      rfidTags.splice(i, 1);
+    }
+  }
+
   const plainKmTags = rfidTags
     .filter((t) => t.roleCode !== 'A' && typeof t.absMeters === 'number')
     .sort((a, b) => a.x - b.x);
@@ -359,17 +390,20 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
     if (claimedNonSignalTextIds.has(t.id)) continue;
     const c = t.clean;
 
-    // 1. TIN: N-46, (N-46), N-205, TIN-12, or parenthesized (53)
-    const tinMatch = c.match(/^\(?((?:TIN|N)[-\s]?\d+[A-Z0-9]*)\)?$/i);
-    const parenTinMatch = !tinMatch ? c.match(/^\((\d+[A-Z]?)\)$/i) : null;
+    // 1. TIN: N-46, (N-46), N-205, TIN-12, N-O48 (OCR O/Q -> 0), or parenthesized (53)
+    const tinMatch = c.match(/^\(?((?:TIN|N)[-\s]?[0-9OQ]+[A-Z0-9]*)\)?$/i);
+    const tinHasDigit = Boolean(tinMatch && /\d/.test(tinMatch[1].replace(/^(?:TIN|N)[-\s]?/i, '')));
+    const parenTinMatch = !tinHasDigit ? c.match(/^\((\d+[A-Z]?)\)$/i) : null;
     if (
-      (tinMatch || (parenTinMatch && !isNearTurnoutJunction(t.x, t.y, 20 * scaleFactor))) &&
+      (tinHasDigit || (parenTinMatch && !isNearTurnoutJunction(t.x, t.y, Math.max(10 * localScale, medianLampR * 8)))) &&
       !/^NOMINAL/i.test(c) &&
       !/^NO\b/i.test(c) &&
       !/^NOT\b/i.test(c) &&
       !/^NONE/i.test(c)
     ) {
-      let normTin = tinMatch ? tinMatch[1].toUpperCase() : `N-${parenTinMatch![1].toUpperCase()}`;
+      let normTin = tinHasDigit
+        ? tinMatch![1].toUpperCase().replace(/^((?:TIN|N)[-\s]?)([0-9OQ]+)/i, (_m, pfx, digits) => `${pfx}${digits.replace(/[OQ]/g, '0')}`)
+        : `N-${parenTinMatch![1].toUpperCase()}`;
       if (/^N\d+/i.test(normTin)) normTin = `N-${normTin.slice(1)}`;
       else if (/^TIN\d+/i.test(normTin)) normTin = `TIN-${normTin.slice(3)}`;
       claimedNonSignalTextIds.add(t.id);
@@ -437,9 +471,10 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
     // 5. Fouling Mark / Shunting Limit Board
     if (/^(?:FM|BSLB|SLB)$/i.test(c)) {
       claimedNonSignalTextIds.add(t.id);
+      const fmTagRadius = Math.max(22 * localScale, s1.measuredTrackGapY * 0.65);
       const nearestTag = rfidGrid
-        .queryRadius(t.x, t.y, 45)
-        .filter((rt) => Math.hypot(rt.x - t.x, rt.y - t.y) < 45)
+        .queryRadius(t.x, t.y, fmTagRadius)
+        .filter((rt) => Math.hypot(rt.x - t.x, rt.y - t.y) < fmTagRadius)
         .sort((a, b) => Math.hypot(a.x - t.x, a.y - t.y) - Math.hypot(b.x - t.x, b.y - t.y))[0];
       const uniqueLabel = nearestTag ? `${c.toUpperCase()} (${nearestTag.label})` : `${c.toUpperCase()}-${foulingMarks.length + 1}`;
       const key = `fm:${uniqueLabel}`;
@@ -457,33 +492,56 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
       continue;
     }
 
-    // 6. Turnout Points (explicit OR paired/junction bare numbers, never stealing multi-lamp/S-tag/<num>A signals)
+    // 6. Turnout Points (explicit OR paired/junction bare numbers, scaled cleanly to layout)
+    const ptGapY = Math.max(s1.localGapY(t.x, t.y), 12 * localScale);
     const isExplicitPoint =
       /^(?:P-[A-Z0-9]+|PT[-\s]?\d+[A-Z0-9]*|P\d+[A-Z]?|IN[-\s]?\d+[A-Z0-9]*)$/i.test(c) ||
       /^\d+[A-Z]?\s*(?:A|B)?\s*PT$/i.test(c);
+    const clusterProx = Math.max(8 * localScale, medianLampR * 5.2);
+    const sTagProx = Math.max(12 * localScale, medianLampR * 8.5, ptGapY * 0.42);
     const hasMultiLampOrStrongSignalNear =
       signalClusters.some((grp) => {
         const cx = grp.reduce((acc, g) => acc + g.x, 0) / grp.length;
         const cy = grp.reduce((acc, g) => acc + g.y, 0) / grp.length;
-        const nearCluster = Math.hypot(cx - t.x, cy - t.y) <= Math.max(18 * localScale, 12);
+        const nearCluster = Math.hypot(cx - t.x, cy - t.y) <= clusterProx;
         return nearCluster && grp.length >= 2;
       }) ||
       (/^\d{1,2}$/.test(c) &&
-        (rfidGrid.queryRadius(t.x, t.y, 30 * localScale).some((rt) => rt.roleCode === 'S' && Math.hypot(rt.x - t.x, rt.y - t.y) <= 30 * localScale) ||
-          textGrid.queryRadius(t.x, t.y, 28 * localScale).some((o) => o.clean.toUpperCase() === `${c.toUpperCase()}A`)));
+        (rfidGrid.queryRadius(t.x, t.y, sTagProx).some((rt) => rt.roleCode === 'S' && Math.hypot(rt.x - t.x, rt.y - t.y) <= sTagProx) ||
+          textGrid.queryRadius(t.x, t.y, sTagProx).some((o) => o.clean.toUpperCase() === `${c.toUpperCase()}A`)));
     const nearQuarterDome = quarterDomes.some(
-      (qd) => Math.hypot(qd.cx - t.x, qd.cy - t.y) <= Math.max(qd.size * 2.8, medianLampR * 10, 12 * localScale)
+      (qd) => Math.hypot(qd.cx - t.x, qd.cy - t.y) <= Math.max(qd.size * 2.5, medianLampR * 7.5)
     );
+    const circleProx = Math.max(5 * localScale, medianLampR * 4.2);
+    const minLampCircleR = medianLampR > 0 ? medianLampR * 0.65 : 0;
+    const isPairedSwitchNum = isPairedSwitchLabel(c, t.x, t.y, t.id);
+    const nearTurnout = isNearTurnoutJunction(t.x, t.y, Math.max(14 * localScale, ptGapY * 0.62));
+    const smallPointPinNear =
+      medianLampR > 0 &&
+      detectedCircles.some(
+        (dc) =>
+          dc.r >= medianLampR * 0.16 &&
+          dc.r < minLampCircleR &&
+          Math.hypot(dc.x - t.x, dc.y - t.y) <= Math.max(6 * localScale, medianLampR * 4.2)
+      );
+    const insideSignalLampCore =
+      medianLampR > 0 &&
+      signalClusters.some(
+        (grp) =>
+          grp.length >= 2 &&
+          !grp.every((g) => /doted/i.test(g.blockSource || '')) &&
+          grp.some((dc) => dc.r >= minLampCircleR && Math.hypot(dc.x - t.x, dc.y - t.y) <= medianLampR * 2.4)
+      );
     const nearAnyCircle =
       nearQuarterDome ||
-      hasMultiLampOrStrongSignalNear ||
-      circleAspects.some((ca) => Math.hypot(ca.x - t.x, ca.y - t.y) <= Math.max(16 * localScale, 12)) ||
-      detectedCircles.some((dc) => Math.hypot(dc.x - t.x, dc.y - t.y) <= Math.max(16 * localScale, 12));
-    const matchesNearbyRfidNum = /^\d+$/i.test(c) && rfidGrid.queryRadius(t.x, t.y, Math.max(24 * localScale, 20)).some(
+      (isPairedSwitchNum && nearTurnout && smallPointPinNear
+        ? insideSignalLampCore
+        : hasMultiLampOrStrongSignalNear ||
+          circleAspects.some((ca) => ca.r >= minLampCircleR && Math.hypot(ca.x - t.x, ca.y - t.y) <= circleProx) ||
+          detectedCircles.some((dc) => dc.r >= minLampCircleR && Math.hypot(dc.x - t.x, dc.y - t.y) <= circleProx));
+    const matchesNearbyRfidNum = /^\d+$/i.test(c) && rfidGrid.queryRadius(t.x, t.y, Math.max(12 * localScale, medianLampR * 8)).some(
       (rt) => rt.label.replace(/^R-/i, '').replace(/-F$/i, '').toUpperCase() === c.toUpperCase()
     );
-    const isPairedSwitchNum = isPairedSwitchLabel(c, t.x, t.y, t.id);
-    const nearTurnout = isNearTurnoutJunction(t.x, t.y, 24 * Math.max(localScale, 0.7));
     const isLargeUnpaired = /^\d{3}$/.test(c) && Number(c) >= 200 && !isPairedSwitchNum;
     const isSigOcrNonAnchor = t.layer === 'SIG_OCR' && !t.id.includes('anc_pt_');
     const isBareTurnoutPoint =
@@ -491,16 +549,24 @@ export function runStage2Anchors(s1: Stage1Structure, cadHeight: number): Stage2
       !isSigOcrNonAnchor &&
       !matchesNearbyRfidNum &&
       !isLargeUnpaired &&
-      /^\d+[A-D]?$/i.test(c) &&
+      !isInNonTrackZone(t.x, t.y) &&
+      /^[1-9]\d*[A-D]?$/i.test(c) &&
+      !/^\d+(?:D|ID)$/i.test(c) &&
+      !(/^\d+[AB]$/i.test(c) &&
+        !textGrid.queryRadius(t.x, t.y, Math.max(45 * localScale, ptGapY * 2.5)).some((o) => {
+          const om = o.clean.trim().toUpperCase().match(/^(\d+)([AB])$/);
+          const cm = c.trim().toUpperCase().match(/^(\d+)([AB])$/);
+          return Boolean(om && cm && om[1] === cm[1] && om[2] !== cm[2]);
+        })) &&
       !/(?:M|KM)$/i.test(c) &&
-      !hasMultiLampOrStrongSignalNear &&
+      !(isPairedSwitchNum && nearTurnout && smallPointPinNear ? insideSignalLampCore : hasMultiLampOrStrongSignalNear) &&
       !nearAnyCircle &&
-      ((t.layer === 'OCR_TEXT' && /^\d$/.test(c) && !nearTurnout) ? false : nearTurnout || isPairedSwitchNum);
+      ((t.layer === 'OCR_TEXT' && /^\d$/.test(c) && !nearTurnout) ? false : nearTurnout || isPairedSwitchNum || smallPointPinNear);
 
-    if ((isExplicitPoint || isBareTurnoutPoint) && !/^DP/i.test(c) && !/^NOMINAL/i.test(c) && !/^NO\b/i.test(c)) {
+    if ((isExplicitPoint || isBareTurnoutPoint) && !isInNonTrackZone(t.x, t.y) && !/^DP/i.test(c) && !/^NOMINAL/i.test(c) && !/^NO\b/i.test(c)) {
       claimedNonSignalTextIds.add(t.id);
       const cleanPt = normalizePointLabel(c);
-      if (cleanPt !== '-') {
+      if (cleanPt !== '-' && !/^P-0+$/i.test(cleanPt)) {
         const key = `pt:${cleanPt}`;
         if (!seenMisc.has(key)) {
           seenMisc.add(key);

@@ -90,6 +90,7 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     0.45,
     Math.min(3.2, Math.max(effectiveWidth / 2100, effectiveHeight / 360))
   );
+  const absMinLampR = Math.max(0.35, Math.min(0.95, Math.min(effectiveWidth, effectiveHeight) * 0.0022));
 
   const textGridCell = Math.max(25, Math.min(250, 40 * scaleFactor));
   const textGrid = new SpatialGrid(allTexts, textGridCell);
@@ -116,7 +117,7 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     if (/^(?:JN\.?|JUNCTION|STN\.?|CODE|NO\.?|BY|NAME|SIGN|SPL|SPECIAL|CLASS|STANDARD|ORDINARY|TYPE|BLOCK|PANEL|RRI|EI|PI)$/i.test(c)) {
       return true;
     }
-    if (/STATION|STAION|LINE|KM\b|LOC\.|COMM\.|RFID|SIGNALLING|BUILDING|FOG|MODE|AXLE|TOWARDS|FROM\b|ADJACENT|BORDER|FOULING|MARK|REV\.?NO|DRG\.?NO|PREPARED|CHECKED|APPROVED|LEGEND|SECTION|DIVISION|KAVACH|TRACK|POINT|SIGNAL|SHUNT|LOOP|SIDING|DEAD\s*END|MAIN|NOTES?/i.test(c)) {
+    if (/\bCLASS\b|STATION|STAION|LINE|KM\b|LOC\.|COMM\.|RFID|SIGNALLING|BUILDING|FOG|MODE|AXLE|TOWARDS|FROM\b|ADJACENT|BORDER|FOULING|MARK|REV\.?NO|DRG\.?NO|PREPARED|CHECKED|APPROVED|LEGEND|SECTION|DIVISION|KAVACH|TRACK|POINT|SIGNAL|SHUNT|LOOP|SIDING|DEAD\s*END|MAIN|COLLISION|AVOIDANCE|TCAS|SYSTEM|NOTES?/i.test(c)) {
       return true;
     }
     if (/^(?:FM\d*|R-?\d+[A-Z0-9-]*|S\d+[A-Z]?|C\d+[A-Z]?|P-?\d+[A-Z]?|DP\d+[A-Z]?|N-?\d+|SH\d+[A-Z]?|CO\d+[A-Z]?|ID\d+[A-Z]?|D\d+[A-Z]?|\d+(?:\.\d+)?[A-Z]?|\d+m|[SNTGLAX]|DN|UP|STOP|LC|IB|BSL|LSS)$/i.test(c)) {
@@ -248,6 +249,29 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     }
   }
 
+  // Expand OCR-clipped station names (e.g. "NGAPALLI" -> "WANGAPALLI") when a full superstring station name exists on sheet
+  for (const anc of stationAnchors) {
+    if (!anc.name || anc.name.startsWith('STN-')) continue;
+    const upperN = anc.name.toUpperCase();
+    const fuller = stationAnchors.find(
+      (o) => o !== anc && o.name && o.name.length > anc.name.length && o.name.toUpperCase().includes(upperN)
+    );
+    if (fuller) {
+      anc.name = fuller.name;
+      if (!anc.code && fuller.code) anc.code = fuller.code;
+    } else {
+      const fullTok = allTexts.find((t) => {
+        if (isInvalidStationCandidate(t.clean)) return false;
+        const p = parseStationNameCode(t.clean);
+        return p.name.length > anc.name.length && p.name.toUpperCase().endsWith(upperN) && p.name.length <= 28;
+      });
+      if (fullTok) {
+        const p = parseStationNameCode(fullTok.clean);
+        anc.name = p.name;
+        if (!anc.code && p.code) anc.code = p.code;
+      }
+    }
+  }
   if (stationAnchors.length > 0 && !stationAnchors.some((a) => a.isMain)) {
     const sorted = [...stationAnchors].sort((a, b) => a.x - b.x);
     sorted[Math.floor(sorted.length / 2)].isMain = true;
@@ -452,15 +476,16 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     .sort((a, b) => a.y - b.y || a.x1 - b.x1);
   const tableCandidateRows: Array<{ y: number; x1: number; x2: number; hasTableWords: boolean; vertBridgeCount: number; triCount: number }> = [];
   for (const h of sortedHForGrid) {
-    const bandHalfY = Math.max(16 * scaleFactor, 14);
+    const bandHalfY = Math.max(9.5 * scaleFactor, 8);
     const wordsInBand = textGrid
       .queryBox(h.x1 - 4 * scaleFactor, h.y - bandHalfY, h.x2 + 4 * scaleFactor, h.y + bandHalfY)
       .filter((t) => t.x >= h.x1 - 4 * scaleFactor && t.x <= h.x2 + 4 * scaleFactor && Math.abs(t.y - h.y) <= bandHalfY);
     const kwHits = wordsInBand.filter((t) => tableKeywordRe.test(t.clean) || isProseNoteText(t.clean)).length;
     const standaloneRfidWords = wordsInBand.filter((t) => /^R[-–]?\d+/i.test(t.clean.trim())).length;
     const triNearRow = triGridRaw
-      .queryBox(h.x1, h.y - 6 * scaleFactor, h.x2, h.y + 6 * scaleFactor)
-      .filter((tr) => tr.cx >= h.x1 && tr.cx <= h.x2 && Math.abs(tr.cy - h.y) <= 5 * scaleFactor).length;
+      .queryBox(h.x1, h.y - 8 * scaleFactor, h.x2, h.y + 8 * scaleFactor)
+      .filter((tr) => tr.cx >= h.x1 && tr.cx <= h.x2 && Math.abs(tr.cy - h.y) <= 8 * scaleFactor).length;
+    if (triNearRow >= 1 && standaloneRfidWords >= 1) continue;
     const bridgedVertXs = new Set<number>();
     for (const v of vertGrid.queryBox(h.x1 - 2, h.y - 40 * scaleFactor, h.x2 + 2, h.y + 40 * scaleFactor)) {
       if (v.x >= h.x1 - 2 && v.x <= h.x2 + 2 && v.minY <= h.y + 2.0 && v.maxY >= h.y - 2.0 && v.len >= 12 * scaleFactor) {
@@ -501,7 +526,7 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
         const r = tableCandidateRows[j];
         const overlap = Math.min(maxX, r.x2) - Math.max(minX, r.x1);
         const minSpan = Math.min(maxX - minX, r.x2 - r.x1);
-        if (overlap >= minSpan * 0.45 && r.y >= minY - 42 * scaleFactor && r.y <= maxY + 42 * scaleFactor) {
+        if (overlap >= minSpan * 0.45 && r.y >= minY - 24 * scaleFactor && r.y <= maxY + 24 * scaleFactor) {
           usedRowIdx[j] = true;
           stack.push(r);
           minX = Math.min(minX, r.x1);
@@ -515,10 +540,10 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     }
     if (kwRows >= 1 && (stack.length >= 2 || maxY - minY >= 10 * scaleFactor)) {
       excludedTableBoxes.push({
-        minX: minX - 6 * scaleFactor,
-        minY: minY - 12 * scaleFactor,
-        maxX: maxX + 6 * scaleFactor,
-        maxY: maxY + 10 * scaleFactor,
+        minX: minX - 4 * scaleFactor,
+        minY: minY - 3.5 * scaleFactor,
+        maxX: maxX + 4 * scaleFactor,
+        maxY: maxY + 3.0 * scaleFactor,
       });
     }
   }
@@ -564,74 +589,165 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     }
   }
   const activeTrackRailYs = longRailYsPre.filter((y) => y > activeMinY + effectiveHeight * 0.08);
-  if (activeTrackRailYs.length >= 2) {
-    const lowestTrackRailY = activeTrackRailYs[0];
+  const lowestTrackRailY = activeTrackRailYs.length >= 2 ? activeTrackRailYs[0] : undefined;
+  if (lowestTrackRailY !== undefined) {
     if (titleBlockMaxY >= lowestTrackRailY - 1.5) {
       titleBlockMaxY = Math.max(activeMinY + effectiveHeight * 0.04, lowestTrackRailY - 2.0);
     }
   }
 
+  // Helper to check if a point lies inside an active non-border track corridor (never erase real signals/labels on rails)
+  const preRailSegs = horizSegsAll.filter((h) => {
+    if (h.len < minPreRailLen) return false;
+    if (isHorizInExcludedTable(h.x1, h.x2, h.y)) return false;
+    if (h.y <= titleBlockMaxY) return false;
+    if (h.len >= effectiveWidth * 0.88 && (h.y <= effMinY + effectiveHeight * 0.08 || h.y >= effMaxY - effectiveHeight * 0.08)) {
+      const hasTrackFeatureNear =
+        triGrid.queryBox(h.x1, h.y - 16 * scaleFactor, h.x2, h.y + 16 * scaleFactor).some((tr) => Math.abs(tr.cy - h.y) <= 14 * scaleFactor) ||
+        textGrid
+          .queryBox(h.x1, h.y - 18 * scaleFactor, h.x2, h.y + 18 * scaleFactor)
+          .some((t) => /^R[-–]?\d+/i.test(t.clean) && Math.abs(t.y - h.y) <= 16 * scaleFactor);
+      if (!hasTrackFeatureNear) return false;
+    }
+    return true;
+  });
+  const isNearLiveTrackCorridor = (px: number, py: number, tolY = 12 * Math.max(scaleFactor, 0.8)): boolean =>
+    preRailSegs.some((r) => px >= r.x1 - 24 * scaleFactor && px <= r.x2 + 24 * scaleFactor && Math.abs(r.y - py) <= tolY);
+
   const noteBoxZones: Array<{ minX: number; minY: number; maxX: number; maxY: number }> = [];
   const titleBlockZones: Array<{ minX: number; minY: number; maxX: number; maxY: number }> = [...excludedTableBoxes];
   for (const t of allTexts) {
     if (/(?:^\s*NOTES?\s*[:.-]?$|\bLEGEND\s*[:.-]?$|\bREVISION\s*HISTORY)/i.test(t.clean)) {
-      noteBoxZones.push({
-        minX: Math.max(activeMinX, t.x - 30 * scaleFactor),
+      if (isNearLiveTrackCorridor(t.x, t.y, 10 * scaleFactor)) continue;
+      // Stop the note zone above any live track rail below t.y, or within a bounded corner-box height
+      const belowRails = preRailSegs
+        .filter((r) => t.x >= r.x1 - 24 * scaleFactor && t.x <= r.x2 + 24 * scaleFactor && r.y < t.y - 6 * scaleFactor)
+        .map((r) => r.y);
+      const nearestRailBelowY = belowRails.length > 0 ? Math.max(...belowRails) : -Infinity;
+      const boxMinY = Math.max(
+        activeMinY,
+        t.y - Math.max(95 * scaleFactor, effectiveHeight * 0.24),
+        Number.isFinite(nearestRailBelowY) ? nearestRailBelowY + 12 * scaleFactor : -Infinity
+      );
+      if (t.y + 8 * scaleFactor > boxMinY) {
+        noteBoxZones.push({
+          minX: Math.max(activeMinX, t.x - 30 * scaleFactor),
+          minY: boxMinY,
+          maxX: Math.min(activeMaxX, t.x + 280 * scaleFactor),
+          maxY: t.y + 8 * scaleFactor,
+        });
+      }
+    }
+  }
+  // Detect structured Title/Signature/Legend corner block(s) clustered by X-gap so left/right corner boxes never bridge across tracks
+  const titleMarkers = allTexts
+    .filter(
+      (t) =>
+        t.y <= activeMinY + effectiveHeight * 0.36 &&
+        (lowestTrackRailY === undefined || t.y <= lowestTrackRailY + 14 * scaleFactor) &&
+        (t.x >= activeMinX + effectiveWidth * 0.48 || /\b(?:REVISION\s*HISTORY|ALT\.?\s*NO)\b/i.test(t.clean)) &&
+        /(?:\bCHECKED\b|\bDRAWN\b|\bREVISION\b|\bALT\.?\s*NO\b|\bS\.?C\.?RLY\.?DRG|\bSIGNAL\s*&\s*TELECOMM|\bREF:\s*SIG\.?PLAN|\bKAVACH\b|\bPREPARED\b)/i.test(
+          t.clean
+        )
+    )
+    .sort((a, b) => a.x - b.x);
+  const titleClusters: AnnotatedText[][] = [];
+  for (const tm of titleMarkers) {
+    const last = titleClusters[titleClusters.length - 1];
+    if (last && tm.x - last[last.length - 1].x <= Math.max(140 * scaleFactor, effectiveWidth * 0.16)) {
+      last.push(tm);
+    } else {
+      titleClusters.push([tm]);
+    }
+  }
+  for (const cluster of titleClusters) {
+    if (cluster.length < 2) continue;
+    const minTMX = Math.min(...cluster.map((t) => t.x));
+    const maxTMX = Math.max(...cluster.map((t) => t.x));
+    const maxTMY = Math.max(...cluster.map((t) => t.y));
+    const tPad = Math.max(scaleFactor, 1.0);
+    const nearRightEdge = maxTMX >= activeMaxX - effectiveWidth * 0.18;
+    const clampedMaxY = Math.min(
+      activeMinY + effectiveHeight * 0.34,
+      maxTMY + 8 * tPad,
+      lowestTrackRailY !== undefined ? lowestTrackRailY - 4 * tPad : Infinity
+    );
+    if (clampedMaxY > activeMinY) {
+      titleBlockZones.push({
+        minX: Math.max(activeMinX, minTMX - 65 * tPad),
         minY: activeMinY,
-        maxX: Math.min(activeMaxX, t.x + 280 * scaleFactor),
-        maxY: t.y + 8 * scaleFactor,
+        maxX: nearRightEdge ? activeMaxX : Math.min(activeMaxX, maxTMX + 120 * tPad),
+        maxY: clampedMaxY,
       });
     }
   }
-  // Detect structured Title/Signature/Legend corner block (CHECKED / DRAWN / REVISION / S.C.RLY.DRG / SIGNAL & TELECOMM)
-  const titleMarkers = allTexts.filter(
-    (t) =>
-      t.y <= activeMinY + effectiveHeight * 0.36 &&
-      (t.x >= activeMinX + effectiveWidth * 0.48 || /\b(?:REVISION\s*HISTORY|ALT\.?\s*NO)\b/i.test(t.clean)) &&
-      /(?:\bCHECKED\b|\bDRAWN\b|\bREVISION\b|\bALT\.?\s*NO\b|\bS\.?C\.?RLY\.?DRG|\bSIGNAL\s*&\s*TELECOMM|\bREF:\s*SIG\.?PLAN|\bKAVACH\b|\bPREPARED\b)/i.test(
-        t.clean
-      )
-  );
-  if (titleMarkers.length >= 2) {
-    const minTMX = Math.min(...titleMarkers.map((t) => t.x));
-    const maxTMY = Math.max(...titleMarkers.map((t) => t.y));
-    const tPad = Math.max(scaleFactor, 1.0);
-    titleBlockZones.push({
-      minX: Math.max(activeMinX, minTMX - 180 * tPad),
-      minY: activeMinY,
-      maxX: activeMaxX,
-      maxY: Math.min(activeMinY + effectiveHeight * 0.34, maxTMY + 26 * tPad),
-    });
-  }
-  // Detect Legend line-style box (e.g. "1.DN Main" + "2.UP Main" / "MMTS Down") in lower region
+  // Detect Legend line-style box (e.g. "1.DN Main" + "2.UP Main" / "MMTS Down", or standalone LEGEND heading with legend keywords)
   const legendMarkers = allTexts.filter(
     (t) =>
       t.y <= activeMinY + effectiveHeight * 0.38 &&
+      (lowestTrackRailY === undefined || t.y <= lowestTrackRailY + 12 * scaleFactor) &&
       /^(?:[12]\.\s*(?:DN|UP)\s*MAIN|LEGEND\s*[:.-]?)$/i.test(t.clean.trim())
   );
+  const singleLegendHeaders = allTexts.filter(
+    (t) =>
+      (lowestTrackRailY === undefined ? t.y <= activeMinY + effectiveHeight * 0.38 : t.y <= lowestTrackRailY - 10 * scaleFactor) &&
+      /^LEGEND\s*[:.-]?$/i.test(t.clean.trim())
+  );
+  for (const lh of singleLegendHeaders) {
+    const lPad = Math.max(scaleFactor, 1.0);
+    const nearbyLegendWords = allTexts.filter(
+      (t) =>
+        Math.abs(t.x - lh.x) <= 95 * lPad &&
+        t.y <= lh.y + 8 * lPad &&
+        t.y >= activeMinY &&
+        /^(?:SIGNAL|NORMAL|FOOT|TAG|TIN|DISCRIMINATION|EXIT|POINT|TURNOUT)$/i.test(t.clean.trim())
+    );
+    if (nearbyLegendWords.length >= 2) {
+      const clampedMaxY = Math.min(
+        lh.y + 8 * lPad,
+        lowestTrackRailY !== undefined ? lowestTrackRailY - 4 * lPad : Infinity
+      );
+      if (clampedMaxY > activeMinY) {
+        titleBlockZones.push({
+          minX: Math.max(activeMinX, Math.min(lh.x, ...nearbyLegendWords.map((w) => w.x)) - 25 * lPad),
+          minY: activeMinY,
+          maxX: Math.min(activeMaxX, Math.max(lh.x, ...nearbyLegendWords.map((w) => w.x)) + 45 * lPad),
+          maxY: clampedMaxY,
+        });
+      }
+    }
+  }
   if (legendMarkers.length >= 2) {
     const minLX = Math.min(...legendMarkers.map((t) => t.x));
     const maxLX = Math.max(...legendMarkers.map((t) => t.x));
     const maxLY = Math.max(...legendMarkers.map((t) => t.y));
     const lPad = Math.max(scaleFactor, 1.0);
-    titleBlockZones.push({
-      minX: Math.max(activeMinX, minLX - 260 * lPad),
-      minY: activeMinY,
-      maxX: Math.min(activeMaxX, maxLX + 240 * lPad),
-      maxY: Math.min(activeMinY + effectiveHeight * 0.34, maxLY + 24 * lPad),
-    });
+    const clampedMaxY = Math.min(
+      activeMinY + effectiveHeight * 0.34,
+      maxLY + 10 * lPad,
+      lowestTrackRailY !== undefined ? lowestTrackRailY - 4 * lPad : Infinity
+    );
+    if (clampedMaxY > activeMinY && maxLX - minLX <= effectiveWidth * 0.45) {
+      titleBlockZones.push({
+        minX: Math.max(activeMinX, minLX - 180 * lPad),
+        minY: activeMinY,
+        maxX: Math.min(activeMaxX, maxLX + 180 * lPad),
+        maxY: clampedMaxY,
+      });
+    }
   }
 
   const isInNonTrackZone = (px: number, py: number): boolean => {
     if (py <= titleBlockMaxY) return true;
     for (const tz of titleBlockZones) {
       if (px >= tz.minX && px <= tz.maxX && py >= tz.minY && py <= tz.maxY) {
+        if (isNearLiveTrackCorridor(px, py, 20 * Math.max(scaleFactor, 0.8))) continue;
         return true;
       }
     }
     for (const nz of noteBoxZones) {
       if (px >= nz.minX && px <= nz.maxX && py >= nz.minY && py <= nz.maxY) {
-        if (!activeTrackRailYs.some((ry) => Math.abs(ry - py) <= 4 * scaleFactor)) {
+        if (!isNearLiveTrackCorridor(px, py, 16 * Math.max(scaleFactor, 0.8))) {
           return true;
         }
       }
@@ -871,6 +987,233 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     }
   }
 
+  // Reconstruct dashed/dotted circles (e.g., adjacent-station signals in DWG or flattened PDF arcs/dashes)
+  {
+    const multiLampSolidRadii: number[] = [];
+    const preDashGrid = new SpatialGrid(rawDetectedCircles, Math.max(8, 16 * scaleFactor));
+    for (const c of rawDetectedCircles) {
+      if (c.r < absMinLampR || c.r > 18.0 * Math.max(scaleFactor, 1.0)) continue;
+      const hasLampNb = preDashGrid.queryRadius(c.x, c.y, c.r * 3.8).some((nb) => {
+        if (nb === c) return false;
+        const rMax = Math.max(c.r, nb.r);
+        const rMin = Math.min(c.r, nb.r);
+        if (rMin / Math.max(rMax, 1e-4) < 0.8) return false;
+        const dx = Math.abs(c.x - nb.x);
+        const dy = Math.abs(c.y - nb.y);
+        const dist = Math.hypot(dx, dy);
+        return dist >= rMax * 1.4 && dist <= rMax * 3.4 && (dy <= rMax * 0.55 || dx <= rMax * 0.55);
+      });
+      if (hasLampNb) multiLampSolidRadii.push(c.r);
+    }
+    const solidRadii = (
+      multiLampSolidRadii.length >= 4
+        ? multiLampSolidRadii
+        : rawDetectedCircles
+            .map((c) => c.r)
+            .filter((r) => r >= absMinLampR && r <= 12.0 * Math.max(scaleFactor, 1.0))
+    ).sort((a, b) => a - b);
+    const seedMedR = solidRadii.length > 0 ? solidRadii[Math.floor(solidRadii.length * 0.5)] : 1.8 * Math.max(scaleFactor, 1.0);
+    const minDashR = Math.max(0.65, seedMedR * 0.72);
+    const maxDashR = Math.max(seedMedR * 1.48, 5.5 * Math.max(scaleFactor, 1.0));
+    const maxFragSpan = maxDashR * 1.45;
+
+    interface DashArcFrag {
+      x: number;
+      y: number;
+      minX: number;
+      maxX: number;
+      minY: number;
+      maxY: number;
+      pts: CadPoint[];
+      layer: string;
+    }
+    const curvedArcFrags: DashArcFrag[] = [];
+    const straightDashFrags: DashArcFrag[] = [];
+    for (const e of cad.entities) {
+      if (e.blockSource === 'DOTED_PDF_SIGNAL') continue;
+      if ((e.type === 'LINE' || e.type === 'LWPOLYLINE' || e.type === 'POLYLINE') && e.points && e.points.length >= 2 && e.points.length <= 10) {
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const p of e.points) {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.y > maxY) maxY = p.y;
+        }
+        const w = maxX - minX;
+        const h = maxY - minY;
+        const span = Math.max(w, h);
+        const diag = Math.hypot(w, h);
+        if (diag < Math.max(0.18, seedMedR * 0.1) || span > maxFragSpan) continue;
+        if (e.points.length >= 8 && span > 0 && Math.min(w, h) / span >= 0.72) continue;
+        const item: DashArcFrag = {
+          x: (minX + maxX) * 0.5,
+          y: (minY + maxY) * 0.5,
+          minX,
+          maxX,
+          minY,
+          maxY,
+          pts: e.points,
+          layer: e.layer,
+        };
+        if (e.points.length >= 3) {
+          // Verify smooth non-closed open arc (skip closed glyph loops or sharp 90-degree letter bends)
+          const pFirst = e.points[0];
+          const pLast = e.points[e.points.length - 1];
+          const closedLoop = Math.hypot(pLast.x - pFirst.x, pLast.y - pFirst.y) <= diag * 0.18;
+          if (!closedLoop && e.points.length >= 4) {
+            curvedArcFrags.push(item);
+          }
+        } else {
+          straightDashFrags.push(item);
+        }
+      }
+    }
+
+    const rawSolidGrid = new SpatialGrid(rawDetectedCircles, Math.max(4, seedMedR * 3));
+    const runDashedClusterPass = (frags: DashArcFrag[], curvedPass: boolean) => {
+      if (frags.length < (curvedPass ? 3 : 6)) return;
+      const dashTol = Math.max(1.06, Math.min(seedMedR * 0.62, 1.20 * Math.max(scaleFactor / 1.2, 1.0)));
+      const fragGrid = new SpatialGrid(frags.map((f, idx) => ({ ...f, idx })), Math.max(3, seedMedR * 3));
+      const usedFrag = new Array(frags.length).fill(false);
+
+      for (let i = 0; i < frags.length; i++) {
+        if (usedFrag[i]) continue;
+        usedFrag[i] = true;
+        const comp: DashArcFrag[] = [frags[i]];
+        const q = [frags[i]];
+        while (q.length > 0 && comp.length < 48) {
+          const cur = q.shift()!;
+          for (const cand of fragGrid.queryRadius(cur.x, cur.y, dashTol + maxFragSpan * 1.25)) {
+            if (usedFrag[cand.idx]) continue;
+            const gapX = Math.max(0, cur.minX - cand.maxX, cand.minX - cur.maxX);
+            const gapY = Math.max(0, cur.minY - cand.maxY, cand.minY - cur.maxY);
+            if (gapX <= dashTol && gapY <= dashTol) {
+              usedFrag[cand.idx] = true;
+              comp.push(cand);
+              q.push(cand);
+            }
+          }
+        }
+        if (comp.length < (curvedPass ? 3 : 6)) continue;
+
+        // Trim 1-2 outlier label/stem fragments protruding perpendicular to a multi-fragment dashed head
+        let trimmedComp = comp;
+        if (trimmedComp.length >= 6) {
+          const ysSorted = trimmedComp.map((f) => f.y).sort((a, b) => a - b);
+          const xsSorted = trimmedComp.map((f) => f.x).sort((a, b) => a - b);
+          const medY = ysSorted[Math.floor(ysSorted.length / 2)];
+          const medX = xsSorted[Math.floor(xsSorted.length / 2)];
+          const bandLim = seedMedR * 1.28;
+          const yBand = trimmedComp.filter((f) => Math.abs(f.y - medY) <= bandLim);
+          const xBand = trimmedComp.filter((f) => Math.abs(f.x - medX) <= bandLim);
+          const xSpan = xsSorted[xsSorted.length - 1] - xsSorted[0];
+          const ySpan = ysSorted[ysSorted.length - 1] - ysSorted[0];
+          if (xSpan >= ySpan && yBand.length >= 4 && yBand.length >= Math.ceil(trimmedComp.length * 0.72) && ySpan > seedMedR * 2.4) {
+            trimmedComp = yBand;
+          } else if (ySpan > xSpan && xBand.length >= 4 && xBand.length >= Math.ceil(trimmedComp.length * 0.72) && xSpan > seedMedR * 2.4) {
+            trimmedComp = xBand;
+          }
+        }
+
+        let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
+        for (const f of trimmedComp) {
+          if (f.minX < bx0) bx0 = f.minX;
+          if (f.maxX > bx1) bx1 = f.maxX;
+          if (f.minY < by0) by0 = f.minY;
+          if (f.maxY > by1) by1 = f.maxY;
+        }
+        const bw = bx1 - bx0;
+        const bh = by1 - by0;
+        if (bw < minDashR * 1.5 || bh < minDashR * 1.5 || Math.max(bw, bh) > maxDashR * 14) continue;
+
+        const horizChain = bw >= bh;
+        const longSpan = horizChain ? bw : bh;
+        const shortSpan = horizChain ? bh : bw;
+        const ratio = longSpan / Math.max(shortSpan, 1e-4);
+        const k = ratio >= 1.45 ? Math.max(1, Math.min(6, Math.round(ratio))) : 1;
+        const cellW = horizChain ? bw / k : bw;
+        const cellH = horizChain ? bh : bh / k;
+        if (Math.min(cellW, cellH) / Math.max(cellW, cellH, 1e-4) < 0.72) continue;
+        const cRad = (cellW + cellH) * 0.25;
+        if (cRad < minDashR || cRad > maxDashR) continue;
+
+        for (let ci = 0; ci < k; ci++) {
+          const subCx = horizChain ? bx0 + (ci + 0.5) * cellW : (bx0 + bx1) * 0.5;
+          const subCy = horizChain ? (by0 + by1) * 0.5 : by0 + (ci + 0.5) * cellH;
+          if (
+            rawSolidGrid
+              .queryRadius(subCx, subCy, cRad * 1.2)
+              .some((uc) => Math.hypot(uc.x - subCx, uc.y - subCy) < Math.max(uc.r, cRad) * 0.55)
+          ) {
+            continue;
+          }
+          const subX0 = horizChain ? bx0 + ci * cellW : bx0;
+          const subX1 = subX0 + cellW;
+          const subY0 = horizChain ? by0 : by0 + ci * cellH;
+          const subY1 = subY0 + cellH;
+          const subFrags = trimmedComp.filter(
+            (f) =>
+              f.x >= subX0 - 0.14 * cRad &&
+              f.x <= subX1 + 0.14 * cRad &&
+              f.y >= subY0 - 0.14 * cRad &&
+              f.y <= subY1 + 0.14 * cRad
+          );
+          if (subFrags.length < (curvedPass ? 3 : 6)) continue;
+
+          // Validate tight annular rim adherence + tangential direction (rejects SHX glyphs & rectangular boxes)
+          let totalPts = 0;
+          let rimPts = 0;
+          let tangentOkFrags = 0;
+          const rimFrags = new Set<number>();
+          const quadMask = new Set<string>();
+          subFrags.forEach((f, fIdx) => {
+            let fragRimPts = 0;
+            for (const p of f.pts) {
+              totalPts++;
+              const dist = Math.hypot(p.x - subCx, p.y - subCy);
+              if (dist >= cRad * 0.76 && dist <= cRad * 1.24) {
+                rimPts++;
+                fragRimPts++;
+                rimFrags.add(fIdx);
+                if (Math.abs(p.x - subCx) > cRad * 0.14 && Math.abs(p.y - subCy) > cRad * 0.14) {
+                  quadMask.add(`${p.x > subCx ? 1 : -1},${p.y > subCy ? 1 : -1}`);
+                }
+              }
+            }
+            if (fragRimPts === f.pts.length && f.pts.length >= 2) {
+              const p0 = f.pts[0];
+              const pN = f.pts[f.pts.length - 1];
+              const vx = pN.x - p0.x;
+              const vy = pN.y - p0.y;
+              const vLen = Math.hypot(vx, vy);
+              const rx = f.x - subCx;
+              const ry = f.y - subCy;
+              const rLen = Math.hypot(rx, ry);
+              if (vLen > 0 && rLen > 0 && Math.abs(vx * rx + vy * ry) / (vLen * rLen) <= 0.45) {
+                tangentOkFrags++;
+              }
+            }
+          });
+          const reqFrags = curvedPass ? 3 : 6;
+          if (
+            rimFrags.size >= reqFrags &&
+            tangentOkFrags >= reqFrags &&
+            quadMask.size >= 3 &&
+            totalPts > 0 &&
+            rimPts / totalPts >= 0.84
+          ) {
+            const dup = { x: subCx, y: subCy, r: cRad, blockSource: 'DOTED_PDF_SIGNAL', layer: comp[0].layer };
+            rawDetectedCircles.push(dup);
+            rawSolidGrid.insert(dup);
+          }
+        }
+      }
+    };
+
+    runDashedClusterPass(curvedArcFrags, true);
+    runDashedClusterPass(straightDashFrags, false);
+  }
+
   const detectedCircles: typeof rawDetectedCircles = [];
   const circleDedupGrid = new SpatialGrid<(typeof rawDetectedCircles)[0]>([], Math.max(3, 5 * scaleFactor));
   for (const c of rawDetectedCircles) {
@@ -972,7 +1315,7 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
       }
     }
 
-    // Detect external Junction Route Indicator ('<', '>', '/') legs extending out from rim
+    // Detect external Junction Route Indicator ('<', '>', '/') feather/leg pairs extending out from rim
     let jriLeft = 0;
     let jriRight = 0;
     for (const s of chordGrid.queryRadius(c.x, c.y, c.r * 2.5)) {
@@ -988,7 +1331,7 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
       if (outerX < c.x - c.r * 0.5) jriLeft++;
       else if (outerX > c.x + c.r * 0.5) jriRight++;
     }
-    const hasJunctionRouteIndicator = jriLeft >= 1 || jriRight >= 1;
+    const hasJunctionRouteIndicator = jriLeft >= 2 || jriRight >= 2;
     const junctionRouteDirection: 'LEFT' | 'RIGHT' | undefined =
       jriLeft > jriRight ? 'LEFT' : jriRight > jriLeft ? 'RIGHT' : undefined;
 
@@ -1010,16 +1353,74 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
       continue;
     }
 
-    let horiz = 0, vert = 0, diagPos = 0, diagNeg = 0;
+    // Gather interior aspect stroke candidates & merge collinear dashed fragments before counting orientations
+    const rawInteriorSegs: Array<{ x1: number; y1: number; x2: number; y2: number; mx: number; my: number; len: number; angleDeg: number }> = [];
     for (const s of chordGrid.queryRadius(c.x, c.y, c.r * 1.25)) {
-      if (Math.hypot(s.mx - c.x, s.my - c.y) > c.r * 0.48) continue;
-      if (s.len < c.r * 0.55 || s.len > c.r * 2.4) continue;
-      if (Math.hypot(s.x1 - c.x, s.y1 - c.y) > c.r * 1.06 || Math.hypot(s.x2 - c.x, s.y2 - c.y) > c.r * 1.06) continue;
+      if (Math.hypot(s.mx - c.x, s.my - c.y) > c.r * 0.86) continue;
+      if (s.len < c.r * 0.25 || s.len > c.r * 2.4) continue;
+      if (Math.hypot(s.x1 - c.x, s.y1 - c.y) > c.r * 1.12 || Math.hypot(s.x2 - c.x, s.y2 - c.y) > c.r * 1.12) continue;
       const angleDeg = ((Math.atan2(s.y2 - s.y1, s.x2 - s.x1) * 180) / Math.PI + 180) % 180;
-      if (angleDeg <= 18 || angleDeg >= 162) horiz++;
-      else if (angleDeg >= 72 && angleDeg <= 108) vert++;
-      else if (angleDeg > 18 && angleDeg < 72) diagPos++;
-      else diagNeg++;
+      rawInteriorSegs.push({ ...s, angleDeg });
+    }
+
+    const usedSeg = new Array(rawInteriorSegs.length).fill(false);
+    let horiz = 0;
+    let vert = 0;
+    let diagPos = 0;
+    let diagNeg = 0;
+    const diagPosGroups: Array<{ mx: number; my: number }> = [];
+    const diagNegGroups: Array<{ mx: number; my: number }> = [];
+    for (let si = 0; si < rawInteriorSegs.length; si++) {
+      if (usedSeg[si]) continue;
+      usedSeg[si] = true;
+      const base = rawInteriorSegs[si];
+      const theta = (base.angleDeg * Math.PI) / 180;
+      const ux = Math.cos(theta);
+      const uy = Math.sin(theta);
+      const nx = -uy;
+      const ny = ux;
+      const groupPts: Array<{ x: number; y: number }> = [
+        { x: base.x1, y: base.y1 },
+        { x: base.x2, y: base.y2 },
+      ];
+      let sumLen = base.len;
+
+      for (let sj = si + 1; sj < rawInteriorSegs.length; sj++) {
+        if (usedSeg[sj]) continue;
+        const cand = rawInteriorSegs[sj];
+        const rawDiff = Math.abs(cand.angleDeg - base.angleDeg);
+        const angleDiff = Math.min(rawDiff, 180 - rawDiff);
+        if (angleDiff > 14) continue;
+        const perpDist = Math.abs((cand.mx - base.mx) * nx + (cand.my - base.my) * ny);
+        if (perpDist > c.r * 0.16) continue;
+        usedSeg[sj] = true;
+        sumLen += cand.len;
+        groupPts.push({ x: cand.x1, y: cand.y1 }, { x: cand.x2, y: cand.y2 });
+      }
+
+      let minProj = Infinity;
+      let maxProj = -Infinity;
+      for (const gp of groupPts) {
+        const pr = (gp.x - base.mx) * ux + (gp.y - base.my) * uy;
+        if (pr < minProj) minProj = pr;
+        if (pr > maxProj) maxProj = pr;
+      }
+      const totalSpan = maxProj - minProj;
+      const midProj = (minProj + maxProj) * 0.5;
+      const mergedMx = base.mx + midProj * ux;
+      const mergedMy = base.my + midProj * uy;
+      if (totalSpan < c.r * 0.65 && sumLen < c.r * 0.58) continue;
+      if (Math.hypot(mergedMx - c.x, mergedMy - c.y) > c.r * 0.58) continue;
+
+      if (base.angleDeg <= 18 || base.angleDeg >= 162) horiz++;
+      else if (base.angleDeg >= 72 && base.angleDeg <= 108) vert++;
+      else if (base.angleDeg > 18 && base.angleDeg < 72) {
+        diagPos++;
+        diagPosGroups.push({ mx: mergedMx, my: mergedMy });
+      } else {
+        diagNeg++;
+        diagNegGroups.push({ mx: mergedMx, my: mergedMy });
+      }
     }
     if (horiz + vert + diagPos + diagNeg === 0) {
       unstrokedCircles.push(c);
@@ -1049,13 +1450,25 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     let hasDiagnosticStrokes = true;
     let circleBlanked = false;
     const diagTotal = diagPos + diagNeg;
+    const hasDistinctParallelPair = (pts: Array<{ mx: number; my: number }>): boolean => {
+      for (let i = 0; i < pts.length; i++) {
+        for (let j = i + 1; j < pts.length; j++) {
+          if (Math.hypot(pts[i].mx - pts[j].mx, pts[i].my - pts[j].my) >= c.r * 0.14) return true;
+        }
+      }
+      return false;
+    };
+    const isDoubleDiagPos = diagPos >= 2 && hasDistinctParallelPair(diagPosGroups);
+    const isDoubleDiagNeg = diagNeg >= 2 && hasDistinctParallelPair(diagNegGroups);
+
     if (horiz >= 1 && (horiz >= 2 * (vert + diagTotal) || (vert === 0 && diagTotal === 0))) {
       aspect = 'Green';
       rawPattern = horiz >= 2 ? 'Double-Horizontal(Green)' : 'Horizontal(Green)';
     } else if (vert >= 1 && (vert >= 2 * (horiz + diagTotal) || (horiz === 0 && diagTotal === 0))) {
       aspect = 'Red';
       rawPattern = vert >= 2 ? 'Double-Vertical(Red)' : 'Vertical(Red)';
-    } else if (diagPos >= 2 || diagNeg >= 2) {
+    } else if (isDoubleDiagPos || isDoubleDiagNeg) {
+      // Rule 2: Two or more distinct parallel slanted strokes ('//' or '\\') inside a chamber = Double Yellow
       aspect = 'Double Yellow';
       rawPattern = 'Double-Diagonal(Double Yellow)';
     } else if (diagPos >= 1 && diagNeg >= 1) {
@@ -1126,9 +1539,10 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     }
   }
 
-  // Calibrate medianLampR predominantly from multi-lamp uniform-radius signal heads outside tables/legends
+  // Calibrate medianLampR predominantly from solid stroked multi-lamp uniform-radius signal heads outside tables/legends
   const activeCircleAspects = circleAspects.filter((ca) => !isInNonTrackZone(ca.x, ca.y));
   const rawCaGrid = new SpatialGrid(activeCircleAspects, Math.max(8, 18 * scaleFactor));
+  const solidMultiLampRadii: number[] = [];
   const multiLampRadii: number[] = [];
   for (const ca of activeCircleAspects) {
     let hasNeighborLamp = false;
@@ -1145,20 +1559,31 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
         break;
       }
     }
-    if (hasNeighborLamp) multiLampRadii.push(ca.r);
+    if (hasNeighborLamp) {
+      multiLampRadii.push(ca.r);
+      if (ca.hasStrokes && !ca.isBlanked && ca.blockSource !== 'DOTED_PDF_SIGNAL') {
+        solidMultiLampRadii.push(ca.r);
+      }
+    }
   }
-  const basisRadii = (multiLampRadii.length >= 4 ? multiLampRadii : activeCircleAspects.map((ca) => ca.r)).sort((a, b) => a - b);
-  // Pick densest radius-weighted modal cluster across multi-lamp chains (prevents tiny 0.65 dots/rivets or oversized 2x markers from hijacking real lamps)
+  const basisRadii = (
+    solidMultiLampRadii.length >= 4
+      ? solidMultiLampRadii
+      : multiLampRadii.length >= 4
+        ? multiLampRadii
+        : activeCircleAspects.map((ca) => ca.r)
+  ).sort((a, b) => a - b);
+  // Pick densest modal cluster across multi-lamp chains (without large-radius sqrt bias that hijacks compact sheets)
   const modalPool =
-    basisRadii.filter((rr) => rr >= 0.85).length >= 6
-      ? basisRadii.filter((rr) => rr >= 0.85)
+    basisRadii.filter((rr) => rr >= absMinLampR).length >= 6
+      ? basisRadii.filter((rr) => rr >= absMinLampR)
       : basisRadii;
   let modalR = modalPool.length > 0 ? modalPool[Math.floor(modalPool.length * 0.5)] : 1.5;
   if (modalPool.length >= 6) {
     let bestBinScore = -1;
     for (const rCand of modalPool) {
       const cnt = modalPool.filter((rr) => rr >= rCand * 0.78 && rr <= rCand * 1.28).length;
-      const binScore = cnt * Math.min(2.2, Math.sqrt(rCand));
+      const binScore = cnt * (1 + 0.04 * Math.min(2.5, rCand));
       if (binScore > bestBinScore) {
         bestBinScore = binScore;
         modalR = rCand;
@@ -1166,12 +1591,12 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     }
   }
   const prelimMedR = modalR;
-  const mainRadii = basisRadii.filter((r) => r >= prelimMedR * 0.72 && r <= prelimMedR * 1.65);
+  const mainRadii = basisRadii.filter((r) => r >= prelimMedR * 0.65 && r <= prelimMedR * 1.65);
   const medianLampR = mainRadii.length > 0 ? mainRadii[Math.floor(mainRadii.length / 2)] : prelimMedR;
-  const localScale = basisRadii.length > 0 ? Math.max(0.45, Math.min(2.4, medianLampR / 1.5)) : scaleFactor;
+  const localScale = basisRadii.length > 0 ? Math.max(0.32, Math.min(2.4, medianLampR / 1.5)) : scaleFactor;
 
   const smallDotCircles = detectedCircles.filter(
-    (c) => c.r >= Math.max(0.15, medianLampR * 0.12) && c.r <= medianLampR * 0.55
+    (c) => c.r >= Math.max(0.12, medianLampR * 0.10) && c.r <= medianLampR * 0.48
   );
   const smallDotGrid = new SpatialGrid(smallDotCircles, Math.max(4, medianLampR * 5));
 
@@ -1195,7 +1620,7 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
   for (const e of cad.entities) {
     if (
       e.blockSource === 'PDF_QUARTER_DOME' ||
-      ((e.type === 'LWPOLYLINE' || e.type === 'POLYLINE') && e.points && e.points.length >= 3 && e.points.length <= 8) ||
+      ((e.type === 'LWPOLYLINE' || e.type === 'POLYLINE') && e.points && e.points.length >= 4 && e.points.length <= 8 && !e.id.startsWith('rtri_')) ||
       (e.type === 'SPLINE' && e.points && e.points.length >= 6 && e.points.length <= 12)
     ) {
       if (!e.points || e.points.length < 3) continue;
@@ -1353,7 +1778,9 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
     .map((t) => ({ x: t.x, y: t.y }));
   const mainCircleAspects = circleAspects.filter((ca) => {
     if (isInNonTrackZone(ca.x, ca.y)) return false;
-    if (ca.r < medianLampR * 0.72 || ca.r > medianLampR * 1.75) return false;
+    // Rule 3: ignore circles smaller than half (0.50x) or larger than 1.75x modal main lamp size
+    if (ca.r < medianLampR * 0.50 || ca.r > medianLampR * 1.75) return false;
+    if (ca.r < medianLampR * 0.65 && !ca.hasStrokes) return false;
     if (boomTextPoints.some((bp) => Math.hypot(bp.x - ca.x, bp.y - ca.y) <= Math.max(14 * localScale, medianLampR * 10))) {
       return false;
     }
@@ -1398,8 +1825,8 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
   // -------------------------------------------------------------------------
   // 4. Word-Merged Line Labels, Arbitrary Track Rails, Local Gap & Arrows
   // -------------------------------------------------------------------------
-  const lineKeywordRe = /^(?:UP|DN|DOWN|MMTS|COMM|COMMON|FAST|SLOW|EXPRESS|GOODS|PASSENGER|SUBURBAN|LOOP|MAIN|ROAD|RD|LINE(?:[-—]?\d+)?|SIDING|BYPASS|3RD|4TH|5TH|6TH|(?:UP|DN)[-]?\d+|1\.?DN|2\.?UP)$/i;
-  const fullLinePhraseRe = /\b(?:UP|DN|DOWN|COMMON|COMM|FAST|SLOW|GOODS|PASSENGER|SUBURBAN|EXPRESS|LOOP|MAIN|MMTS|3RD|4TH|5TH|6TH)\b.*\b(?:LINE|MAIN|LOOP|FAST|SLOW|ROAD|LINE[-—]?\d+)\b|\b(?:UP|DN|DOWN|COMMON|COMM)\s*[-]?\s*(?:MAIN|LOOP|FAST|SLOW)\b|\bMMTS\s+(?:UP|DN|DOWN|LINE[-—]?\d+)\b|\b(?:UP|DN|DOWN)\s*[-]?\s*\d+\b|\b(?:LOOP|ROAD|RD)\s*[-]?\s*\d+\b/i;
+  const lineKeywordRe = /^(?:UP|DN|DOWN|MMTS|COMM|COMMON|FAST|SLOW|EXPRESS|GOODS|PASSENGER|SUBURBAN|LOOP|LOOPLINE|MAIN|MAINLINE|UPLINE|DOWNLINE|DNLINE|ROAD|RD|LINE(?:[-—]?\d+)?|SIDING|BYPASS|3RD|4TH|5TH|6TH|(?:UP|DN)[-]?\d+|1\.?DN|2\.?UP)$/i;
+  const fullLinePhraseRe = /\b(?:UP|DN|DOWN|COMMON|COMM|FAST|SLOW|GOODS|PASSENGER|SUBURBAN|EXPRESS|LOOP|MAIN|MMTS|3RD|4TH|5TH|6TH)\b.*\b(?:LINE|LOOPLINE|MAIN|MAINLINE|LOOP|FAST|SLOW|ROAD|LINE[-—]?\d+)\b|\b(?:UP|DN|DOWN|COMMON|COMM)\s*[-]?\s*(?:MAIN|LOOP|LOOPLINE|MAINLINE|FAST|SLOW)\b|\bMMTS\s+(?:UP|DN|DOWN|LINE[-—]?\d+)\b|\b(?:UP|DN|DOWN)\s*[-]?\s*\d+\b|\b(?:LOOP|ROAD|RD)\s*[-]?\s*\d+\b/i;
 
   const lineLabels: AnnotatedText[] = allTexts.filter(
     (t) =>
@@ -1515,7 +1942,7 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
 
   const minMajorSpan = Math.max(effectiveWidth * 0.11, medianLampR * 45, 70 * localScale);
   const majorTrackRails = trackRails.filter((r) => r.maxX - r.minX >= minMajorSpan);
-  const spacingRails = majorTrackRails.length >= 2 ? majorTrackRails : trackRails;
+  let spacingRails = majorTrackRails.length >= 2 ? majorTrackRails : trackRails;
 
   const rawGaps: number[] = [];
   for (let i = 1; i < spacingRails.length; i++) {
@@ -1577,6 +2004,82 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
         return Math.abs(a.y - rail.y) - Math.abs(b.y - rail.y);
       })[0];
     if (ll) rail.lineName = normalizeLineName(ll.clean);
+  }
+
+  // Prune unlabelled zero-RFID horizontals (e.g. long 200m/600m dimension lines or platform outlines)
+  // that shadow an active RFID-bearing track rail so signals and foot tags never snap to dimension lines.
+  const railEvidence = new Map<number, { triCnt: number; rfidCnt: number; named: boolean }>();
+  const evDy = Math.max(4 * localScale, Math.min(medianLampR * 2.3, measuredTrackGapY * 0.25));
+  for (const r of trackRails) {
+    const triCnt = triGrid
+      .queryBox(r.minX - 10 * localScale, r.y - evDy, r.maxX + 10 * localScale, r.y + evDy)
+      .filter((tr) => Math.abs(tr.cy - r.y) <= evDy).length;
+    const rfidCnt = textGrid
+      .queryBox(r.minX - 10 * localScale, r.y - evDy, r.maxX + 10 * localScale, r.y + evDy)
+      .filter(
+        (t) =>
+          /^(?:R[-\s]?\d+[A-Z0-9-]*|N[-\s]?\d+[A-Z0-9-]*)$/i.test(t.clean) &&
+          Math.abs(t.y - r.y) <= evDy
+      ).length;
+    railEvidence.set(r.railId, { triCnt, rfidCnt, named: Boolean(r.lineName) });
+  }
+  const dropShadowRailIds = new Set<number>();
+  for (const rCand of trackRails) {
+    const ev = railEvidence.get(rCand.railId)!;
+    if (ev.rfidCnt > 0) continue;
+    const candSpan = Math.max(1, rCand.maxX - rCand.minX);
+    const shadowedBy = trackRails.find((rReal) => {
+      if (rReal.railId === rCand.railId) return false;
+      const rev = railEvidence.get(rReal.railId)!;
+      if (rev.rfidCnt < 2) return false;
+      const midX = (Math.max(rReal.minX, rCand.minX) + Math.min(rReal.maxX, rCand.maxX)) * 0.5;
+      const gHere = Math.max(localGapY(midX, rReal.y), measuredTrackGapY);
+      const maxShadowDy = ev.triCnt > 0 ? gHere * 0.52 : gHere * 0.68;
+      if (Math.abs(rReal.y - rCand.y) > maxShadowDy) return false;
+      const overlap = Math.min(rReal.maxX, rCand.maxX) - Math.max(rReal.minX, rCand.minX);
+      return overlap >= candSpan * 0.45;
+    });
+    if (shadowedBy) {
+      if (!shadowedBy.lineName && rCand.lineName) {
+        shadowedBy.lineName = rCand.lineName;
+      }
+      dropShadowRailIds.add(rCand.railId);
+    }
+  }
+  // Drop unlabelled zero-RFID table/legend horizontal divider lines completely outside the major RFID-bearing track yard band
+  const majorRfidRailYs = trackRails
+    .filter((r) => r.maxX - r.minX >= minMajorSpan && (railEvidence.get(r.railId)?.rfidCnt || 0) >= 2)
+    .map((r) => r.y)
+    .sort((a, b) => a - b);
+  const yardBandYs =
+    majorRfidRailYs.length >= 2
+      ? majorRfidRailYs
+      : trackRails
+          .filter((r) => (railEvidence.get(r.railId)?.rfidCnt || 0) >= 1)
+          .map((r) => r.y)
+          .sort((a, b) => a - b);
+  if (yardBandYs.length >= 2) {
+    const minYardY = yardBandYs[0];
+    const maxYardY = yardBandYs[yardBandYs.length - 1];
+    const extMargin = Math.max(20 * localScale, measuredTrackGapY * 1.15);
+    for (const rCand of trackRails) {
+      const ev = railEvidence.get(rCand.railId)!;
+      if (
+        !ev.named &&
+        ev.rfidCnt === 0 &&
+        (rCand.y < minYardY - extMargin || rCand.y > maxYardY + extMargin)
+      ) {
+        dropShadowRailIds.add(rCand.railId);
+      }
+    }
+  }
+  if (dropShadowRailIds.size > 0) {
+    const keptRails = trackRails.filter((r) => !dropShadowRailIds.has(r.railId));
+    if (keptRails.length >= 2) {
+      trackRails.splice(0, trackRails.length, ...keptRails);
+      spacingRails = trackRails.filter((r) => r.maxX - r.minX >= minMajorSpan);
+      if (spacingRails.length < 2) spacingRails = [...trackRails];
+    }
   }
   const namedTrackRails = trackRails.filter((r) => Boolean(r.lineName));
 
@@ -1659,6 +2162,16 @@ export function runStage1Structure(cad: CadDocumentData): Stage1Structure {
         if (loopRail) return loopRail;
       }
       const closest = overlappingAll[0];
+      // Prefer verified RFID-bearing or named rails when closely competing against an unlabelled line
+      const evClosest = railEvidence.get(closest.railId);
+      const closestIsUnverified = evClosest && evClosest.triCnt === 0 && evClosest.rfidCnt === 0 && !evClosest.named;
+      if (closestIsUnverified) {
+        const verifiedNear = overlappingAll.find((r) => {
+          const evR = railEvidence.get(r.railId);
+          return evR && (evR.triCnt >= 1 || evR.rfidCnt >= 1 || evR.named) && Math.abs(r.y - y) <= Math.max(Math.abs(closest.y - y) * 1.7, gY * 0.62);
+        });
+        if (verifiedNear) return verifiedNear;
+      }
       // Prefer major line only when its vertical offset from y isn't significantly worse than closest spur
       const majorClose = overlappingAll.find(
         (r) =>

@@ -91,6 +91,12 @@ export interface DetectedSignal {
   hasJunctionRouteIndicator?: boolean;
   junctionRouteDirection?: 'RIGHT' | 'LEFT';
   isAutomaticMarker?: boolean;
+  stemMarker?: 'A' | 'SEMI_AUTO' | 'G' | 'AG' | 'IB' | 'P';
+  hasOffsetAutoMarker?: boolean;
+  isGateSignal?: boolean;
+  isIbSignal?: boolean;
+  isSemiAuto?: boolean;
+  isPermissive?: boolean;
   stationTag?: string;
   confidence: number;
 }
@@ -257,6 +263,9 @@ export function normalizeLineName(raw: string): string {
   }
   if (/^(?:COMMON|COMM)\s*LOOP(?:\s*LINE)?$/.test(clean) || /^LOOP\s*LINE$/.test(clean)) {
     return 'COMMON LOOP LINE';
+  }
+  if (/^MAIN\s*LINE$/.test(clean)) {
+    return 'MAIN LINE';
   }
   return clean;
 }

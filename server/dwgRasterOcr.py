@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 _user_site = os.path.expanduser(r"~\AppData\Local\Programs\Python\Python312\Lib\site-packages")
@@ -30,9 +31,23 @@ from scipy.spatial import cKDTree  # type: ignore[import-not-found]
 
 try:
     from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
-    _rapid_ocr = RapidOCR(use_cls=False)
+    _rapid_ocr = RapidOCR(use_cls=False, intra_op_num_threads=2, inter_op_num_threads=1)
 except Exception:
+    RapidOCR = None  # type: ignore[assignment,misc]
     _rapid_ocr = None
+
+_OCR_WORKERS = max(2, min(6, (os.cpu_count() or 4) // 3))
+_tls = threading.local()
+
+
+def get_rapid_ocr():
+    if _rapid_ocr is None or RapidOCR is None:
+        return None
+    inst = getattr(_tls, "ocr", None)
+    if inst is None:
+        inst = RapidOCR(use_cls=False, intra_op_num_threads=2, inter_op_num_threads=1)
+        _tls.ocr = inst
+    return inst
 
 _TESS_BIN = shutil.which("tesseract") or r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 
@@ -360,9 +375,10 @@ def run_dwg_pipeline(meta, segs, circles):
         crop_x1 = min(img.shape[1], int(dark_xs.max()) + 21)
         crop_y1 = min(img.shape[0], int(dark_ys.max()) + 21)
         crop_img = img[crop_y0:crop_y1, crop_x0:crop_x1]
-        if _rapid_ocr is not None:
+        rapid_inst = get_rapid_ocr()
+        if rapid_inst is not None:
             try:
-                res, _ = _rapid_ocr(crop_img)
+                res, _ = rapid_inst(crop_img)
                 for box, txt, score in (res or []):
                     if score >= 0.40 and txt:
                         xs_b = [p[0] for p in box]
@@ -401,14 +417,10 @@ def run_dwg_pipeline(meta, segs, circles):
 
     raw_annotations = []
     if jobs:
-        if _rapid_ocr is not None:
-            # Sequential calls avoid ONNXRuntime CPU thread thrashing across huge tiles
-            for job in jobs:
-                raw_annotations.extend(exec_tile_ocr(job))
-        else:
-            with ThreadPoolExecutor(max_workers=6) as ex:
-                for tile_hits in ex.map(exec_tile_ocr, jobs):
-                    raw_annotations.extend(tile_hits)
+        max_w = _OCR_WORKERS if _rapid_ocr is not None else 6
+        with ThreadPoolExecutor(max_workers=max_w) as ex:
+            for tile_hits in ex.map(exec_tile_ocr, jobs):
+                raw_annotations.extend(tile_hits)
 
     head_labels = {}
     review_cands = meta.get("reviewCandidates", []) or []
@@ -465,7 +477,7 @@ def run_dwg_pipeline(meta, segs, circles):
                     if glyph_bhs
                     else char_h * 0.55
                 )
-                z_scale = max(8.0, min(60.0, 28.0 / max(label_char_h, 1e-4)))
+                z_scale = max(10.0, min(68.0, 36.0 / max(label_char_h, 1e-4)))
                 c_segs = [s for s in loc_segs if max(s[0], s[2]) >= cx0 and min(s[0], s[2]) <= cx1 and max(s[1], s[3]) >= cy0 and min(s[1], s[3]) <= cy1]
                 if len(c_segs) < 3:
                     return hid, []
@@ -474,9 +486,10 @@ def run_dwg_pipeline(meta, segs, circles):
                     return hid, []
 
                 corridor_hits = []
-                if _rapid_ocr is not None:
+                rapid_inst = get_rapid_ocr()
+                if rapid_inst is not None:
                     try:
-                        res_c, _ = _rapid_ocr(img)
+                        res_c, _ = rapid_inst(img)
                         for rbox, txt, score in (res_c or []):
                             if txt and float(score) >= 0.35:
                                 xs_b = [p[0] for p in rbox]
@@ -491,7 +504,7 @@ def run_dwg_pipeline(meta, segs, circles):
                     except Exception:
                         pass
 
-                if not corridor_hits:
+                if not corridor_hits or len(corridor_hits) <= 1:
                     inv = (img < 200).astype(np.uint8) * 255
                     dil_w = max(3, int(round(label_char_h * z_scale * 0.36)))
                     dil_h = max(2, int(round(label_char_h * z_scale * 0.14)))
@@ -590,24 +603,15 @@ def run_dwg_pipeline(meta, segs, circles):
                     corridor_hits.extend(merged_extra)
                 return hid, corridor_hits
 
-            if _rapid_ocr is not None:
-                for hjob in head_jobs:
-                    hid, hits = exec_head_job(hjob)
+            max_w = _OCR_WORKERS if _rapid_ocr is not None else 4
+            with ThreadPoolExecutor(max_workers=max_w) as ex:
+                for hid, hits in ex.map(exec_head_job, head_jobs):
                     if hits:
                         head_labels[hid] = [
-                            {"text": t, "x": round(x, 2), "y": round(y, 2), "confidence": round(cf, 1)}
+                            {"text": t, "x": round(float(x), 2), "y": round(float(y), 2), "confidence": round(float(cf), 1)}
                             for t, x, y, _, cf in hits
                         ]
                         raw_annotations.extend(hits)
-            else:
-                with ThreadPoolExecutor(max_workers=4) as ex:
-                    for hid, hits in ex.map(exec_head_job, head_jobs):
-                        if hits:
-                            head_labels[hid] = [
-                                {"text": t, "x": round(x, 2), "y": round(y, 2), "confidence": round(cf, 1)}
-                                for t, x, y, _, cf in hits
-                            ]
-                            raw_annotations.extend(hits)
 
     deduped = []
     if raw_annotations:

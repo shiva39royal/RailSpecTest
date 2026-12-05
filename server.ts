@@ -800,6 +800,9 @@ export class ErrorOverlay extends BaseHTMLElement {}
     const serverInstance = app.listen(portToTry, '0.0.0.0', () => {
       console.log(`RailSpec KAVACH Studio running on http://0.0.0.0:${portToTry}`);
     });
+    // Allow long-running offline CAD/OCR extraction requests without Node's 300s default abort
+    serverInstance.requestTimeout = 0;
+    serverInstance.timeout = 0;
     serverInstance.on('error', (err: any) => {
       if (err.code === 'EADDRINUSE' && maxAttempts > 0) {
         console.warn(`Port ${portToTry} is in use, trying port ${portToTry + 1}...`);

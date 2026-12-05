@@ -1,7 +1,11 @@
 import sys
 import os
+import io
 import json
+import math
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 # Ensure user site-packages are reachable if invoked by an alternate Python interpreter
 _user_site = os.path.expanduser(r"~\AppData\Local\Programs\Python\Python312\Lib\site-packages")
 if os.path.exists(_user_site) and _user_site not in sys.path:
@@ -33,33 +37,53 @@ except Exception:
 
 try:
     from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
-    _rapid_ocr = RapidOCR(use_cls=False)
+    _rapid_ocr = RapidOCR(use_cls=False, intra_op_num_threads=2, inter_op_num_threads=1)
 except Exception:
+    RapidOCR = None  # type: ignore[assignment,misc]
     _rapid_ocr = None
 
+_OCR_WORKERS = max(2, min(4, (os.cpu_count() or 4) // 4))
+_tls = threading.local()
 
-def ocr_image_string_primary(img, psm_fallback=None):
+
+def get_rapid_ocr():
+    if _rapid_ocr is None or RapidOCR is None:
+        return None
+    if threading.current_thread() is threading.main_thread():
+        return _rapid_ocr
+    inst = getattr(_tls, "ocr", None)
+    if inst is None:
+        inst = RapidOCR(use_cls=False, intra_op_num_threads=2, inter_op_num_threads=1)
+        _tls.ocr = inst
+    return inst
+
+
+def ocr_image_string_primary(img, psm_fallback=None, allow_tess=True):
     """Run PaddleOCR (RapidOCR) as primary engine; fall back to Tesseract if empty or unavailable."""
-    if _rapid_ocr is not None and _np is not None:
+    ocr_engine = get_rapid_ocr()
+    if ocr_engine is not None and _np is not None:
         try:
             arr = _np.array(img.convert("RGB"))
-            res, _ = _rapid_ocr(arr)
+            res, _ = ocr_engine(arr)
             lines = [str(txt).strip() for _, txt, score in (res or []) if txt and float(score) >= 0.35]
             if lines:
                 return "\n".join(lines)
         except Exception:
             pass
+    if not allow_tess:
+        return ""
     cfg = f"--psm {psm_fallback}" if psm_fallback else ""
     return pytesseract.image_to_string(img, config=cfg)
 
 
-def ocr_image_data_primary(img, tess_cfg="--psm 11"):
+def ocr_image_data_primary(img, tess_cfg="--psm 11", allow_tess=True):
     """Run PaddleOCR (RapidOCR) as primary word/line detector; fall back to Tesseract only on miss."""
     texts, lefts, tops, widths, heights, confs = [], [], [], [], [], []
-    if _rapid_ocr is not None and _np is not None:
+    ocr_engine = get_rapid_ocr()
+    if ocr_engine is not None and _np is not None:
         try:
             arr = _np.array(img.convert("RGB"))
-            res, _ = _rapid_ocr(arr)
+            res, _ = ocr_engine(arr)
             for box, raw_txt, score in (res or []):
                 if not raw_txt or float(score) < 0.35:
                     continue
@@ -86,7 +110,7 @@ def ocr_image_data_primary(img, tess_cfg="--psm 11"):
                     cur_x += pw + max(1.0, bw * 0.04)
         except Exception:
             pass
-    if texts:
+    if texts or not allow_tess:
         return {"text": texts, "left": lefts, "top": tops, "width": widths, "height": heights, "conf": confs}
     return pytesseract.image_to_data(img, config=tess_cfg, output_type=pytesseract.Output.DICT)
 
@@ -152,9 +176,11 @@ def is_toc_document(doc):
     for p in range(min(3, len(doc))):
         t = doc[p].get_text("text").upper()
         if not t.strip():
-            pix = doc[p].get_pixmap(dpi=120)
+            pr_t = doc[p].rect
+            sc_t = min(1.0, 1600.0 / max(pr_t.width, pr_t.height, 1.0))
+            pix = doc[p].get_pixmap(matrix=pymupdf.Matrix(sc_t, sc_t))
             img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            t = ocr_image_string_primary(img).upper()
+            t = ocr_image_string_primary(img, allow_tess=(_rapid_ocr is None)).upper()
         # Explicit TOC title headers
         if 'TABLE OF CONTROL' in t or 'TOC NO' in t or 'STATION CONFIGURATION DATA TESTING' in t:
             return True
@@ -622,6 +648,14 @@ def process_pdf(pdf_path, page_num=1):
     # Check raw drawings at rotation=0 first so already-landscape ink strips inside tall portrait MediaBoxes
     # (e.g. 834x173 drawing inside 842x4082 page) are NEVER falsely rotated 90 degrees.
     raw_drawings_0 = page.get_drawings()
+    scanned_imgs_0 = page.get_images(full=True) if len(raw_drawings_0) < 30 else []
+    scanned_full_pil = None
+    if len(raw_drawings_0) < 30 and len(scanned_imgs_0) == 1 and not is_toc:
+        try:
+            _img_info = doc.extract_image(scanned_imgs_0[0][0])
+            scanned_full_pil = Image.open(io.BytesIO(_img_info['image'])).convert('RGB')
+        except Exception:
+            scanned_full_pil = None
     raw_ink_portrait = False
     if raw_drawings_0:
         r0_w = max(d['rect'].x1 for d in raw_drawings_0) - min(d['rect'].x0 for d in raw_drawings_0)
@@ -637,41 +671,84 @@ def process_pdf(pdf_path, page_num=1):
     rot_page_rect = page_rect
     if not is_toc and raw_ink_portrait:
         best_score = -1
-        for rot in (90, 270, 0):
-            page.set_rotation(rot)
-            r_rect = page.rect
-            # Crop central 55% panoramic band (contains station banners, line labels, RFID/Signal text) at crisp resolution
-            test_clip = pymupdf.Rect(r_rect.width * 0.2, 0.0, r_rect.width * 0.8, r_rect.height)
-            test_clip.normalize()
-            test_clip.intersect(r_rect)
-            if test_clip.is_empty or test_clip.width < 2.0 or test_clip.height < 2.0:
-                continue
-            preview_scale = min(2.0, 2400.0 / max(test_clip.width, test_clip.height, 1.0))
-            pix = page.get_pixmap(clip=test_clip, matrix=pymupdf.Matrix(preview_scale, preview_scale))
-            if pix.width < 8 or pix.height < 8 or len(pix.samples) == 0:
-                continue
-            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            ocr_d = ocr_image_data_primary(img, tess_cfg='--psm 11')
-            score = 0
-            words_up = []
-            for wi, wtxt in enumerate(ocr_d['text']):
-                w_clean = wtxt.strip().upper()
-                w_conf = int(ocr_d['conf'][wi])
-                if not w_clean or w_conf < 45:
+        rot_scores = []
+        if scanned_full_pil is not None:
+            thumb_sc = min(1.0, 2000.0 / max(scanned_full_pil.width, scanned_full_pil.height, 1))
+            thumb_base = scanned_full_pil.resize(
+                (max(64, int(scanned_full_pil.width * thumb_sc)), max(64, int(scanned_full_pil.height * thumb_sc))),
+                Image.Resampling.BILINEAR,
+            )
+            for rot in (270, 90, 0):
+                if rot == 270:
+                    cand_im = thumb_base.transpose(Image.Transpose.ROTATE_90)
+                elif rot == 90:
+                    cand_im = thumb_base.transpose(Image.Transpose.ROTATE_270)
+                else:
+                    cand_im = thumb_base
+                img = cand_im.crop((0, int(cand_im.height * 0.15), cand_im.width, int(cand_im.height * 0.85)))
+                ocr_d = ocr_image_data_primary(img, tess_cfg='--psm 11', allow_tess=(_rapid_ocr is None))
+                score = 0
+                words_up = []
+                for wi, wtxt in enumerate(ocr_d['text']):
+                    w_clean = wtxt.strip().upper()
+                    w_conf = int(ocr_d['conf'][wi])
+                    if not w_clean or w_conf < 45:
+                        continue
+                    if re.match(r'^[A-Z]{3,}$', w_clean):
+                        score += 3 if w_conf >= 65 else 1
+                    words_up.append(w_clean)
+                joined_up = ' '.join(words_up)
+                for kw in ['STATION', 'SIGNAL', 'RFID', 'NOMINAL', 'REVERSE', 'MAIN', 'LOOP', 'LINE', 'BUILDING', 'COLLISION', 'AVOIDANCE', 'SYSTEM', 'COMMUNICATIONS', 'KAVACH', 'GATE', 'CROSSING', 'TURNOUT', 'TRACK', 'BERTH', 'PLATFORM', 'UP', 'DOWN', 'TIN']:
+                    if kw in joined_up:
+                        score += 18
+                score += len(re.findall(r'R-?\d{2,4}', joined_up)) * 5
+                score += len(re.findall(r'\b(?:S|SH|ID|D)\d{1,3}[A-Z]?\b', joined_up)) * 4
+                score += len(re.findall(r'\bN-?\d{1,3}\b', joined_up)) * 3
+                if score > best_score:
+                    best_score = score
+                    best_rot = rot
+                if best_score >= 45:
+                    break
+            if best_rot == 270:
+                scanned_full_pil = scanned_full_pil.transpose(Image.Transpose.ROTATE_90)
+            elif best_rot == 90:
+                scanned_full_pil = scanned_full_pil.transpose(Image.Transpose.ROTATE_270)
+        else:
+            for rot in (270, 90, 0):
+                page.set_rotation(rot)
+                r_rect = page.rect
+                # Crop central 60% panoramic band at crisp resolution
+                test_clip = pymupdf.Rect(r_rect.width * 0.2, 0.0, r_rect.width * 0.8, r_rect.height)
+                test_clip.normalize()
+                test_clip.intersect(r_rect)
+                if test_clip.is_empty or test_clip.width < 2.0 or test_clip.height < 2.0:
                     continue
-                if re.match(r'^[A-Z]{3,}$', w_clean):
-                    score += 3 if w_conf >= 65 else 1
-                words_up.append(w_clean)
-            joined_up = ' '.join(words_up)
-            for kw in ['STATION', 'SIGNAL', 'RFID', 'NOMINAL', 'REVERSE', 'MAIN', 'LOOP', 'LINE', 'BUILDING', 'COLLISION', 'AVOIDANCE', 'SYSTEM', 'COMMUNICATIONS', 'KAVACH', 'GATE', 'CROSSING', 'TURNOUT', 'TRACK', 'BERTH', 'PLATFORM', 'UP', 'DOWN', 'TIN']:
-                if kw in joined_up:
-                    score += 18
-            score += len(re.findall(r'R-?\d{2,4}', joined_up)) * 5
-            score += len(re.findall(r'\b(?:S|SH|ID|D)\d{1,3}[A-Z]?\b', joined_up)) * 4
-            score += len(re.findall(r'\bN-?\d{1,3}\b', joined_up)) * 3
-            if score > best_score:
-                best_score = score
-                best_rot = rot
+                preview_scale = min(1.8, 2200.0 / max(test_clip.width, test_clip.height, 1.0))
+                pix = page.get_pixmap(clip=test_clip, matrix=pymupdf.Matrix(preview_scale, preview_scale))
+                if pix.width < 8 or pix.height < 8 or len(pix.samples) == 0:
+                    continue
+                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                ocr_d = ocr_image_data_primary(img, tess_cfg='--psm 11', allow_tess=(_rapid_ocr is None))
+                score = 0
+                words_up = []
+                for wi, wtxt in enumerate(ocr_d['text']):
+                    w_clean = wtxt.strip().upper()
+                    w_conf = int(ocr_d['conf'][wi])
+                    if not w_clean or w_conf < 45:
+                        continue
+                    if re.match(r'^[A-Z]{3,}$', w_clean):
+                        score += 3 if w_conf >= 65 else 1
+                    words_up.append(w_clean)
+                joined_up = ' '.join(words_up)
+                for kw in ['STATION', 'SIGNAL', 'RFID', 'NOMINAL', 'REVERSE', 'MAIN', 'LOOP', 'LINE', 'BUILDING', 'COLLISION', 'AVOIDANCE', 'SYSTEM', 'COMMUNICATIONS', 'KAVACH', 'GATE', 'CROSSING', 'TURNOUT', 'TRACK', 'BERTH', 'PLATFORM', 'UP', 'DOWN', 'TIN']:
+                    if kw in joined_up:
+                        score += 18
+                score += len(re.findall(r'R-?\d{2,4}', joined_up)) * 5
+                score += len(re.findall(r'\b(?:S|SH|ID|D)\d{1,3}[A-Z]?\b', joined_up)) * 4
+                score += len(re.findall(r'\bN-?\d{1,3}\b', joined_up)) * 3
+                if score > best_score:
+                    best_score = score
+                    best_rot = rot
         page.set_rotation(best_rot)
         rot_page_rect = page.rect
         page_rect = rot_page_rect
@@ -773,47 +850,93 @@ def process_pdf(pdf_path, page_num=1):
     native_has_sigs = sum(1 for t in native_tokens if re.match(r'^(?:S|SH|ID|D)\d+[A-Z]?$', t)) >= 4
     needs_tiled_ocr = len(non_trivial_native) < 30 or (vector_path_count > 100 and not (native_has_points and native_has_tcs and native_has_sigs))
 
+    # Estimate active ink scale and stroke glyph height for dimensionless circle & OCR resolution thresholds
+    min_ink_dim = min(max(10.0, ink_x1 - ink_x0), max(10.0, ink_y1 - ink_y0))
+    dyn_min_rad = max(0.35, min(1.15, min_ink_dim * 0.0022))
+    glyph_stroke_hs = []
+    if drawings:
+        for d_g in drawings:
+            dr = d_g['rect']
+            dw_g, dh_g = dr.width, dr.height
+            min_g_h = max(0.18, min_ink_dim * 0.0012)
+            if min_g_h <= dh_g <= max(14.0, min_ink_dim * 0.04) and max(0.14, min_ink_dim * 0.0009) <= dw_g <= max(14.0, min_ink_dim * 0.04):
+                glyph_stroke_hs.append(dh_g)
+    est_glyph_h = sorted(glyph_stroke_hs)[int(len(glyph_stroke_hs) * 0.65)] if len(glyph_stroke_hs) >= 12 else max(1.6, min_ink_dim * 0.011)
+
     if needs_tiled_ocr:
-        # Build OCR tile list: for wide strip layouts (including rotated tall strips),
-        # tile horizontally into overlapping crisp crops with --psm 11 so tiny 3pt text
-        # is 25-35px tall and never misread.
+        # Build OCR tile list scaled dynamically by measured glyph height (~22-26px target height)
         ocr_tiles = []
         if clip_h < 350 or clip_w > clip_h * 2.2:
-            num_tiles = max(5, min(9, int(round(clip_w / max(clip_h * 0.65, 100.0)))))
+            if vector_path_count < 30:
+                num_tiles = max(4, min(6, int(round(clip_w / max(clip_h * 0.90, 120.0)))))
+            else:
+                num_tiles = max(5, min(10, int(round(clip_w / max(clip_h * 0.65, 100.0)))))
             tile_w = clip_w / num_tiles
-            overlap = tile_w * 0.14
-            target_scale = min(6.0, min(3800.0 / max(tile_w, 1.0), max(3.6, 2200.0 / max(clip_h, 1.0))))
+            overlap = tile_w * (0.08 if vector_path_count < 30 else 0.14)
+            if vector_path_count < 30:
+                # Pure scanned bitmap: keep tile height ~2200px to avoid excessive multi-MP OCR latency
+                target_scale = min(2.5, min(3200.0 / max(tile_w, 1.0), 2300.0 / max(clip_h, 1.0)))
+            else:
+                glyph_zoom = 26.0 / max(est_glyph_h, 1.0)
+                max_strip_zoom = 16.0 if clip_h < 250 else 10.5
+                target_scale = min(max_strip_zoom, min(4000.0 / max(tile_w, 1.0), max(3.6, glyph_zoom, 2400.0 / max(clip_h, 1.0))))
             for ti in range(num_tiles):
                 tx0 = max(clip_rect.x0, clip_rect.x0 + ti * tile_w - (overlap if ti > 0 else 0.0))
                 tx1 = min(clip_rect.x1, clip_rect.x0 + (ti + 1) * tile_w + (overlap if ti < num_tiles - 1 else 0.0))
                 t_rect = pymupdf.Rect(tx0, clip_rect.y0, tx1, clip_rect.y1)
                 ocr_tiles.append((t_rect, target_scale, '--psm 11'))
         else:
-            dpi = 200 if (rot_page_rect.width > 4000 or rot_page_rect.height > 4000) else 250
-            ocr_tiles.append((clip_rect, dpi / 72.0, ''))
+            glyph_zoom = 22.0 / max(est_glyph_h, 1.2) if vector_path_count >= 30 else 2.5
+            target_scale = min(9.5, max(2.5, glyph_zoom), 4000.0 / max(clip_w, clip_h, 1.0))
+            ocr_tiles.append((clip_rect, target_scale, ''))
 
         seen_ocr_pts = seen_ocr_pts if 'seen_ocr_pts' in locals() else []
+        rendered_tiles = []
         for tile_rect, tile_scale, tess_cfg in ocr_tiles:
             if tile_rect is None:
-                pix = page.get_pixmap(matrix=pymupdf.Matrix(tile_scale, tile_scale))
                 t_x0, t_y0 = 0.0, 0.0
                 t_w, t_h = rot_page_rect.width, rot_page_rect.height
+                t_x1, t_y1 = t_w, t_h
             else:
                 tile_rect.normalize()
                 tile_rect.intersect(page_rect)
                 if tile_rect.is_empty or tile_rect.width < 2.0 or tile_rect.height < 2.0:
                     continue
-                pix = page.get_pixmap(clip=tile_rect, matrix=pymupdf.Matrix(tile_scale, tile_scale))
-                t_x0, t_y0 = tile_rect.x0, tile_rect.y0
+                t_x0, t_y0, t_x1, t_y1 = tile_rect.x0, tile_rect.y0, tile_rect.x1, tile_rect.y1
                 t_w, t_h = max(1.0, tile_rect.width), max(1.0, tile_rect.height)
 
-            if pix.width < 8 or pix.height < 8 or len(pix.samples) == 0:
+            if scanned_full_pil is not None:
+                sx_f = scanned_full_pil.width / max(page_w, 1.0)
+                sy_f = scanned_full_pil.height / max(page_h, 1.0)
+                img = scanned_full_pil.crop((max(0, int(t_x0 * sx_f)), max(0, int(t_y0 * sy_f)), min(scanned_full_pil.width, int(math.ceil(t_x1 * sx_f))), min(scanned_full_pil.height, int(math.ceil(t_y1 * sy_f)))))
+                tw_tgt = int(round(t_w * tile_scale))
+                th_tgt = int(round(t_h * tile_scale))
+                if img.width > tw_tgt * 1.35 and tw_tgt >= 32 and th_tgt >= 32:
+                    img = img.resize((tw_tgt, th_tgt), Image.Resampling.BILINEAR)
+            else:
+                if tile_rect is None:
+                    pix = page.get_pixmap(matrix=pymupdf.Matrix(tile_scale, tile_scale))
+                else:
+                    pix = page.get_pixmap(clip=tile_rect, matrix=pymupdf.Matrix(tile_scale, tile_scale))
+                if pix.width < 8 or pix.height < 8 or len(pix.samples) == 0:
+                    continue
+                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            if img.width < 8 or img.height < 8:
                 continue
-            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            ocr_data = ocr_image_data_primary(img, tess_cfg=tess_cfg)
+            rendered_tiles.append((img, t_x0, t_y0, img.width / t_w, img.height / t_h, tess_cfg))
+
+        if rendered_tiles:
+            workers = max(1, min(_OCR_WORKERS, len(rendered_tiles)))
+            if workers > 1:
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    tile_ocr_results = list(ex.map(lambda item: ocr_image_data_primary(item[0], tess_cfg=item[5]), rendered_tiles))
+            else:
+                tile_ocr_results = [ocr_image_data_primary(rendered_tiles[0][0], tess_cfg=rendered_tiles[0][5])]
+        else:
+            tile_ocr_results = []
+
+        for (img, t_x0, t_y0, scale_x, scale_y, _tess_cfg), ocr_data in zip(rendered_tiles, tile_ocr_results):
             n_items = len(ocr_data['text'])
-            scale_x = pix.width / t_w
-            scale_y = pix.height / t_h
 
             for i in range(n_items):
                 raw_word = ocr_data['text'][i].strip()
@@ -834,7 +957,8 @@ def process_pdf(pdf_path, page_num=1):
                 # Strict noise filter: reject low-confidence tokens and tiny 1-2 digit specks
                 if conf < 20:
                     continue
-                if re.match(r'^\d{1,2}$', clean_word) and conf < (32 if pt_h >= 2.5 else 48):
+                norm_digit_h = max(1.0, min_ink_dim * 0.007)
+                if re.match(r'^\d{1,2}$', clean_word) and conf < (32 if pt_h >= norm_digit_h else 48):
                     continue
                 if re.match(r'^(?:C\d|\d+A)$', clean_word, re.IGNORECASE) and conf < 45:
                     continue
@@ -851,9 +975,10 @@ def process_pdf(pdf_path, page_num=1):
                         continue
 
                 # Deduplicate words across overlapping horizontal tiles
+                dedup_tol = min(6.0, max(1.8, min_ink_dim * 0.015))
                 dup = False
                 for (sx, sy, st) in seen_ocr_pts:
-                    if st == clean_word and abs(sx - pt_x) < 6.0 and abs(sy - pt_y) < 6.0:
+                    if st == clean_word and abs(sx - pt_x) < dedup_tol and abs(sy - pt_y) < dedup_tol:
                         dup = True
                         break
                 if dup:
@@ -885,6 +1010,8 @@ def process_pdf(pdf_path, page_num=1):
     circles = []
     lines = []
     dash_frags = []
+    arc_dash_frags = []
+    micro_frags = []
 
     # Pre-detect solid black blanked lamp circles drawn as vertical stacks of dark horizontal 'fs'/'f' fill strips
     # (e.g. blanked Green chambers on 59, 2119(2), 2107 in GT_BT.pdf) so their fill scanlines NEVER emit fake Green LINEs.
@@ -1067,7 +1194,7 @@ def process_pdf(pdf_path, page_num=1):
 
         aspect_ratio = min(w, h) / max(w, h, 1e-4)
         poly_quads = set()
-        if 6 <= len(line_items) <= 64 and not has_two_ortho_legs and not has_curves and 0.6 <= rad <= 40.0 and aspect_ratio >= 0.85:
+        if 6 <= len(line_items) <= 64 and not has_two_ortho_legs and not has_curves and dyn_min_rad <= rad <= 40.0 and aspect_ratio >= 0.85:
             eps_pq = max(w, h) * 0.08
             for it in line_items:
                 p = it[1]
@@ -1124,9 +1251,9 @@ def process_pdf(pdf_path, page_num=1):
                     "points": qd_pts[:8]
                 })
         elif (
-            0.6 <= rad <= 40.0
+            dyn_min_rad <= rad <= 40.0
             and aspect_ratio >= 0.80
-            and abs(w - h) < max(0.6, rad * 0.35)
+            and abs(w - h) < max(0.45, rad * 0.36)
             and ((has_curves and curve_quads_hit >= 3) or (has_curves and not curve_items) or is_poly_circle)
         ):
             cid = f"circle_{len(circles)+1}"
@@ -1193,7 +1320,7 @@ def process_pdf(pdf_path, page_num=1):
                         s_ar = min(sw, sh) / max(sw, sh, 1e-4)
                         scx, scy = (sx0 + sx1) * 0.5, (sy0 + sy1) * 0.5
                         sq_hit = len({(1 if px > scx else -1, 1 if py > scy else -1) for px, py in sub_pts if abs(px - scx) > sw * 0.08 and abs(py - scy) > sh * 0.08})
-                        if 0.6 <= s_rad <= 40.0 and s_ar >= 0.78 and abs(sw - sh) < max(0.6, s_rad * 0.35) and sq_hit >= 3:
+                        if dyn_min_rad <= s_rad <= 40.0 and s_ar >= 0.78 and abs(sw - sh) < max(0.45, s_rad * 0.36) and sq_hit >= 3:
                             cid = f"circle_{len(circles)+1}"
                             c_rec = {"id": cid, "x": round(scx, 2), "y": round(scy, 2), "r": round(s_rad, 2), "layer": "PDF_VECTOR", "color": color}
                             e_rec = {"id": cid, "type": "CIRCLE", "layer": "PDF_VECTOR", "color": color, "center": {"x": round(scx, 2), "y": round(scy, 2)}, "radius": round(s_rad, 2)}
@@ -1217,8 +1344,39 @@ def process_pdf(pdf_path, page_num=1):
                     if len(tri_pts) == 3:
                         entities.append({"id": f"poly_{len(entities)+1}", "type": "LWPOLYLINE", "layer": "PDF_VECTOR", "color": color, "points": tri_pts})
                 continue
-            if 0.35 <= max(w, h) <= 10.0 and min(w, h) <= 5.0 and len(items) >= 1:
-                dash_frags.append((r.x0, page_h - r.y1, r.x1, page_h - r.y0, cx, cy, color))
+            if not (draw_type in ('f', 'fs') and is_dark_fill) and max(0.25, dyn_min_rad * 0.45) <= max(w, h) <= 10.0 and min(w, h) <= 5.5 and len(items) >= 1:
+                fit_c = None
+                if len(items) >= 3:
+                    pts_a = []
+                    for ait in items:
+                        if ait[0] == 'l':
+                            if not pts_a:
+                                pts_a.append((ait[1].x, page_h - ait[1].y))
+                            pts_a.append((ait[2].x, page_h - ait[2].y))
+                        elif ait[0] == 'c' and len(ait) >= 5:
+                            if not pts_a:
+                                pts_a.append((ait[1].x, page_h - ait[1].y))
+                            pts_a.append((ait[4].x, page_h - ait[4].y))
+                    if len(pts_a) >= 3:
+                        ax1, ay1 = pts_a[0]
+                        ax2, ay2 = pts_a[len(pts_a) // 2]
+                        ax3, ay3 = pts_a[-1]
+                        det_c = 2.0 * (ax1 * (ay2 - ay3) + ax2 * (ay3 - ay1) + ax3 * (ay1 - ay2))
+                        if abs(det_c) > 1e-4:
+                            as1 = ax1 * ax1 + ay1 * ay1
+                            as2 = ax2 * ax2 + ay2 * ay2
+                            as3 = ax3 * ax3 + ay3 * ay3
+                            ux = (as1 * (ay2 - ay3) + as2 * (ay3 - ay1) + as3 * (ay1 - ay2)) / det_c
+                            uy = (as1 * (ax3 - ax2) + as2 * (ax1 - ax3) + as3 * (ax2 - ax1)) / det_c
+                            ur = ((ux - ax1) ** 2 + (uy - ay1) ** 2) ** 0.5
+                            if dyn_min_rad <= ur <= 25.0:
+                                fit_c = (ux, uy, ur)
+                frag_rec = (r.x0, page_h - r.y1, r.x1, page_h - r.y0, cx, cy, color, len(items), fit_c)
+                dash_frags.append(frag_rec)
+                if len(items) >= 3:
+                    arc_dash_frags.append(frag_rec)
+            elif draw_type == 'f' and is_dark_fill and 0.01 <= max(w, h) <= 0.32 and len(items) >= 1:
+                micro_frags.append((r.x0, page_h - r.y1, r.x1, page_h - r.y0, cx, cy, color, len(items), None))
             if not has_curves and 2 <= len(line_items) <= 6 and 1.5 <= max(w, h) <= 28.0 and 1.2 <= min(w, h) <= 28.0:
                 tri_pts = []
                 for it in line_items:
@@ -1237,8 +1395,53 @@ def process_pdf(pdf_path, page_num=1):
                         "points": tri_pts
                     })
 
-        # Always extract individual line segments (never emit solid-fill scanline hatch polygons inside blanked lamps)
+        # Always extract individual line segments (converting thin 4-edge filled quads into centerline strokes, while skipping blanked-lamp fill hatches)
         inside_blanked_lamp = in_blanked_fill_box(r.x0, page_h - r.y1, r.x1, page_h - r.y0)
+        is_thin_quad_stroke = False
+        quad_stroke_pts = None
+        if draw_type in ('f', 'fs') and is_dark_fill and len(line_items) == 4 and not inside_blanked_lamp:
+            q_pts = [line_items[0][1], line_items[0][2], line_items[2][1], line_items[2][2]]
+            xs_qp = [p.x for p in q_pts]
+            ys_qp = [p.y for p in q_pts]
+            # Order around perimeter via angle from centroid
+            qcx = sum(xs_qp) * 0.25
+            qcy = sum(ys_qp) * 0.25
+            ring = sorted(q_pts, key=lambda p: math.atan2(p.y - qcy, p.x - qcx))
+            e0 = ((ring[1].x - ring[0].x) ** 2 + (ring[1].y - ring[0].y) ** 2) ** 0.5
+            e1 = ((ring[2].x - ring[1].x) ** 2 + (ring[2].y - ring[1].y) ** 2) ** 0.5
+            e2 = ((ring[3].x - ring[2].x) ** 2 + (ring[3].y - ring[2].y) ** 2) ** 0.5
+            e3 = ((ring[0].x - ring[3].x) ** 2 + (ring[0].y - ring[3].y) ** 2) ** 0.5
+            long_e = max(e0, e1, e2, e3)
+            short_e = min(e0, e1, e2, e3)
+            if 0.0 <= short_e <= max(0.38, min_ink_dim * 0.0025) and long_e >= max(0.25, short_e * 2.4):
+                is_thin_quad_stroke = True
+                if (e0 + e2) <= (e1 + e3):
+                    m1 = ((ring[0].x + ring[1].x) * 0.5, page_h - (ring[0].y + ring[1].y) * 0.5)
+                    m2 = ((ring[2].x + ring[3].x) * 0.5, page_h - (ring[2].y + ring[3].y) * 0.5)
+                else:
+                    m1 = ((ring[1].x + ring[2].x) * 0.5, page_h - (ring[1].y + ring[2].y) * 0.5)
+                    m2 = ((ring[3].x + ring[0].x) * 0.5, page_h - (ring[3].y + ring[0].y) * 0.5)
+                quad_stroke_pts = (m1, m2)
+
+        if is_thin_quad_stroke and quad_stroke_pts is not None:
+            m1, m2 = quad_stroke_pts
+            seg_len = ((m2[0] - m1[0]) ** 2 + (m2[1] - m1[1]) ** 2) ** 0.5
+            if seg_len >= 0.25:
+                x1, y1 = round(m1[0], 2), round(m1[1], 2)
+                x2, y2 = round(m2[0], 2), round(m2[1], 2)
+                lid = f"line_{len(lines)+1}"
+                lines.append({
+                    "id": lid,
+                    "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                    "layer": "PDF_VECTOR", "color": color
+                })
+                entities.append({
+                    "id": lid, "type": "LINE", "layer": "PDF_VECTOR", "color": color,
+                    "points": [{"x": x1, "y": y1}, {"x": x2, "y": y2}],
+                    "start": {"x": x1, "y": y1}, "end": {"x": x2, "y": y2}
+                })
+            continue
+
         skip_fill_lines = (draw_type in ('f', 'fs') and is_dark_fill and (len(line_items) >= 3 or inside_blanked_lamp)) or (
             inside_blanked_lamp and h <= 1.2 and len(line_items) <= 4 and not is_poly_circle
         )
@@ -1269,20 +1472,52 @@ def process_pdf(pdf_path, page_num=1):
                         "end": {"x": x2, "y": y2}
                     })
 
+    # Remove false SOLID_FILL_LAMP tag from hollow annular/outlined rings that co-locate with a stroked circle or contain aspect strokes
+    non_blank_circles = [(c["x"], c["y"], c["r"]) for c in circles if c.get("blockSource") != "SOLID_FILL_LAMP"]
+    ent_by_id = {e["id"]: e for e in entities if e.get("type") == "CIRCLE"}
+    for c_obj in circles:
+        if c_obj.get("blockSource") != "SOLID_FILL_LAMP":
+            continue
+        cx_o, cy_o, cr_o = c_obj["x"], c_obj["y"], c_obj["r"]
+        pos_tol = max(0.35, cr_o * 0.35)
+        has_hollow_twin = any(
+            abs(ox - cx_o) <= pos_tol and abs(oy - cy_o) <= pos_tol and abs(orad - cr_o) <= pos_tol
+            for (ox, oy, orad) in non_blank_circles
+        )
+        has_interior_stroke = False
+        if not has_hollow_twin:
+            for ln in lines:
+                lx0, ly0, lx1, ly1 = ln["x1"], ln["y1"], ln["x2"], ln["y2"]
+                lmx, lmy = (lx0 + lx1) * 0.5, (ly0 + ly1) * 0.5
+                if abs(lmx - cx_o) <= cr_o and abs(lmy - cy_o) <= cr_o:
+                    llen = ((lx1 - lx0) ** 2 + (ly1 - ly0) ** 2) ** 0.5
+                    if 0.25 <= llen <= cr_o * 2.35 and ((lmx - cx_o) ** 2 + (lmy - cy_o) ** 2) ** 0.5 <= cr_o * 0.72:
+                        has_interior_stroke = True
+                        break
+        if has_hollow_twin or has_interior_stroke:
+            c_obj.pop("blockSource", None)
+            e_match = ent_by_id.get(c_obj["id"])
+            if e_match:
+                e_match.pop("blockSource", None)
+
     # Reconstruct dashed/dotted circles (adjacent-station signals) dynamically using cKDTree
-    if dash_frags:
-        solid_rads = sorted([c["r"] for c in circles if 1.2 <= c["r"] <= 15.0])
-        min_rad = solid_rads[0] * 0.7 if solid_rads else 1.5
-        max_rad = solid_rads[-1] * 1.4 if solid_rads else 10.0
-        med_rad = solid_rads[int(len(solid_rads) * 0.75)] if solid_rads else 3.5
-        dash_tol = max(1.6, min(3.2, med_rad * 0.65))
-        n_frags = len(dash_frags)
+    solid_rads = sorted([c["r"] for c in circles if dyn_min_rad <= c["r"] <= 15.0])
+    min_rad = max(0.35, solid_rads[0] * 0.65) if solid_rads else 1.2
+    max_rad = solid_rads[-1] * 1.45 if solid_rads else 10.0
+    med_rad = solid_rads[int(len(solid_rads) * 0.75)] if solid_rads else 3.5
+
+    def reconstruct_dashed_from(frags_list, dash_tol, req_sub_cnt, is_micro=False):
+        if not frags_list:
+            return
+        n_frags = len(frags_list)
         used_dash = [False] * n_frags
         frag_tree = None
-        search_r = dash_tol * 4.5 + max_rad * 0.8
+        search_r = max(0.45, dash_tol * 2.2) if is_micro else max(dash_tol * 4.5 + max_rad * 0.8, max_rad * 2.4)
+        eff_min_rad = max(0.55, dyn_min_rad * 0.80) if is_micro else min_rad
+        eff_max_rad = max(max_rad, 15.0) if is_micro else max_rad
         try:
             from scipy.spatial import cKDTree  # type: ignore[import-not-found]
-            frag_tree = cKDTree([(f[4], f[5]) for f in dash_frags])
+            frag_tree = cKDTree([(f[4], f[5]) for f in frags_list])
         except Exception:
             frag_tree = None
 
@@ -1291,9 +1526,10 @@ def process_pdf(pdf_path, page_num=1):
                 continue
             used_dash[i] = True
             q = [i]
-            comp = [dash_frags[i]]
+            comp = [frags_list[i]]
             while q:
-                cur = dash_frags[q.pop(0)]
+                cur = frags_list[q.pop(0)]
+                fc1 = cur[8]
                 cand_idxs = (
                     frag_tree.query_ball_point((cur[4], cur[5]), search_r)
                     if frag_tree is not None
@@ -1302,14 +1538,27 @@ def process_pdf(pdf_path, page_num=1):
                 for j in cand_idxs:
                     if used_dash[j]:
                         continue
-                    nxt = dash_frags[j]
+                    nxt = frags_list[j]
+                    fc2 = nxt[8]
                     gap_x = max(0.0, cur[0] - nxt[2], nxt[0] - cur[2])
                     gap_y = max(0.0, cur[1] - nxt[3], nxt[1] - cur[3])
-                    if gap_x <= dash_tol and gap_y <= dash_tol:
+                    if fc1 is not None and fc2 is not None:
+                        min_r_pair = min(fc1[2], fc2[2])
+                        c_dist = ((fc1[0] - fc2[0]) ** 2 + (fc1[1] - fc2[1]) ** 2) ** 0.5
+                        r_diff = abs(fc1[2] - fc2[2])
+                        # Reject touching arcs belonging to separate adjacent circle chambers
+                        if c_dist > max(1.4, min_r_pair * 0.42) or r_diff > max(0.9, min_r_pair * 0.35):
+                            continue
+                        same_circle_gap = max(dash_tol * 2.4, min_r_pair * 0.90)
+                        if gap_x <= same_circle_gap and gap_y <= same_circle_gap:
+                            used_dash[j] = True
+                            q.append(j)
+                            comp.append(nxt)
+                    elif gap_x <= dash_tol and gap_y <= dash_tol:
                         used_dash[j] = True
                         q.append(j)
                         comp.append(nxt)
-            if len(comp) < 4:
+            if len(comp) < req_sub_cnt:
                 continue
             # Trim 1-2 protruding stem/route-arm tail fragments so dashed heads (e.g. D12) fit true lamp diameter
             if len(comp) >= 6:
@@ -1321,27 +1570,29 @@ def process_pdf(pdf_path, page_num=1):
                 x_span_core = xs_c[int(len(xs_c) * 0.85)] - xs_c[int(len(xs_c) * 0.15)]
                 if y_span_core >= 2.0 and (ys_c[-1] - ys_c[0]) > max(y_span_core * 1.55, med_rad * 3.0):
                     comp_trim = [f for f in comp if abs(f[5] - med_cy) <= max(y_span_core * 0.72, med_rad * 1.45)]
-                    if len(comp_trim) >= 4:
+                    if len(comp_trim) >= req_sub_cnt:
                         comp = comp_trim
                 if x_span_core >= 2.0 and (xs_c[-1] - xs_c[0]) > max(x_span_core * 1.55, med_rad * 3.0) and y_span_core <= med_rad * 2.6:
                     comp_trim = [f for f in comp if abs(f[4] - med_cx) <= max(x_span_core * 0.72, med_rad * 1.45)]
-                    if len(comp_trim) >= 4:
+                    if len(comp_trim) >= req_sub_cnt:
                         comp = comp_trim
             bx0 = min(f[0] for f in comp)
             by0 = min(f[1] for f in comp)
             bx1 = max(f[2] for f in comp)
             by1 = max(f[3] for f in comp)
             bw, bh = bx1 - bx0, by1 - by0
-            if bw < 2.0 or bh < 2.0 or max(bw, bh) > max_rad * 16.0:
+            if bw < max(0.9, dyn_min_rad * 1.8) or bh < max(0.9, dyn_min_rad * 1.8) or max(bw, bh) > max_rad * 16.0:
                 continue
             k = max(1, min(6, int(round(bw / max(bh, 1.0))) if bw > bh * 1.45 else (int(round(bh / max(bw, 1.0))) if bh > bw * 1.45 else 1)))
             horiz_chain = bw >= bh
+            if not is_micro and not horiz_chain and k >= 2:
+                continue
             cell_w = bw / k if horiz_chain else bw
             cell_h = bh if horiz_chain else bh / k
             if min(cell_w, cell_h) / max(cell_w, cell_h, 0.01) < 0.65:
                 continue
             c_rad = (cell_w + cell_h) / 4.0
-            if not (min_rad <= c_rad <= max_rad):
+            if not (eff_min_rad <= c_rad <= eff_max_rad):
                 continue
             for ci in range(k):
                 sub_x0 = bx0 + ci * cell_w if horiz_chain else bx0
@@ -1349,42 +1600,66 @@ def process_pdf(pdf_path, page_num=1):
                 sub_cx = round(sub_x0 + cell_w / 2.0, 2)
                 sub_cy = round(sub_y0 + cell_h / 2.0, 2)
                 sub_frags = [f for f in comp if (sub_x0 - dash_tol * 0.5 <= f[4] <= sub_x0 + cell_w + dash_tol * 0.5) and (sub_y0 - dash_tol * 0.5 <= f[5] <= sub_y0 + cell_h + dash_tol * 0.5)]
-                if len(sub_frags) < 4:
+                if len(sub_frags) < req_sub_cnt:
                     continue
+                # Reject 1D straight colinear dashed leader/dimension lines (true dashed rings span both X and Y)
+                if frags_list is dash_frags:
+                    xs_sub = [f[4] for f in sub_frags]
+                    ys_sub = [f[5] for f in sub_frags]
+                    if (max(xs_sub) - min(xs_sub)) < c_rad * 0.38 or (max(ys_sub) - min(ys_sub)) < c_rad * 0.38:
+                        continue
                 if any(abs(c["x"] - sub_cx) < c_rad * 0.5 and abs(c["y"] - sub_cy) < c_rad * 0.5 for c in circles):
                     continue
                 cid = f"circle_{len(circles)+1}"
-                circles.append({
+                is_dense_solid = is_micro and len(sub_frags) >= 35
+                c_rec = {
                     "id": cid,
                     "x": sub_cx,
                     "y": sub_cy,
                     "r": round(c_rad, 2),
                     "layer": "PDF_VECTOR",
                     "color": comp[0][6],
-                    "blockSource": "DOTED_PDF_SIGNAL",
-                })
-                entities.append({
+                }
+                e_rec = {
                     "id": cid,
                     "type": "CIRCLE",
                     "layer": "PDF_VECTOR",
                     "color": comp[0][6],
                     "center": {"x": sub_cx, "y": sub_cy},
                     "radius": round(c_rad, 2),
-                    "blockSource": "DOTED_PDF_SIGNAL",
-                })
+                }
+                if not is_dense_solid:
+                    c_rec["blockSource"] = "DOTED_PDF_SIGNAL"
+                    e_rec["blockSource"] = "DOTED_PDF_SIGNAL"
+                circles.append(c_rec)
+                entities.append(e_rec)
+
+    if micro_frags:
+        reconstruct_dashed_from(micro_frags, max(0.32, min(0.55, dyn_min_rad * 0.65)), 12, is_micro=True)
+    if arc_dash_frags:
+        reconstruct_dashed_from(arc_dash_frags, max(1.4, min(2.35, med_rad * 0.44)), 3)
+    if dash_frags:
+        reconstruct_dashed_from(dash_frags, max(1.6, min(3.2, med_rad * 0.65)), 4)
 
     # Raster OpenCV vectorization for pure scanned PDFs (vector_path_count < 30), leaving vector CAD PDFs untouched.
     if vector_path_count < 30 and not is_toc and page_w > 10 and page_h > 10:
         try:
             import cv2  # type: ignore[import-not-found]
-            import math
             import numpy as np  # type: ignore[import-not-found]
 
-            r_scale = min(2.0, max(1.3, 3800.0 / max(page_w, 1.0)))
-            r_pix = page.get_pixmap(matrix=pymupdf.Matrix(r_scale, r_scale))
-            if r_pix.width >= 32 and r_pix.height >= 32 and len(r_pix.samples) > 0:
-                arr = np.frombuffer(r_pix.samples, dtype=np.uint8).reshape(r_pix.height, r_pix.width, r_pix.n)
-                gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY) if r_pix.n >= 3 else arr.copy()
+            r_scale = min(2.0, max(1.05, 3600.0 / max(page_w, 1.0)))
+            if (page_w * r_scale) * (page_h * r_scale) > 9000000.0:
+                r_scale = max(0.85, (9000000.0 / max(page_w * page_h, 1.0)) ** 0.5)
+            gray = None
+            if scanned_full_pil is not None:
+                rw_px, rh_px = max(32, int(round(page_w * r_scale))), max(32, int(round(page_h * r_scale)))
+                gray = np.array(scanned_full_pil.resize((rw_px, rh_px), Image.Resampling.BILINEAR).convert('L'))
+            else:
+                r_pix = page.get_pixmap(matrix=pymupdf.Matrix(r_scale, r_scale))
+                if r_pix.width >= 32 and r_pix.height >= 32 and len(r_pix.samples) > 0:
+                    arr = np.frombuffer(r_pix.samples, dtype=np.uint8).reshape(r_pix.height, r_pix.width, r_pix.n)
+                    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY) if r_pix.n >= 3 else arr.copy()
+            if gray is not None:
                 h_px, w_px = gray.shape
                 bw = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 21, 10)
 
@@ -1551,9 +1826,19 @@ def process_pdf(pdf_path, page_num=1):
                         if len(grp) >= 2:
                             crop_clusters.append(grp)
 
-                    for grp in crop_clusters[:45]:
+                    crop_clusters.sort(key=lambda g: (-len(g), g[0]["x"]))
+                    crop_jobs = []
+                    for grp in crop_clusters:
+                        if len(crop_jobs) >= 18:
+                            break
                         gx = sum(c["x"] for c in grp) / len(grp)
                         gy = sum(c["y"] for c in grp) / len(grp)
+                        # Skip zoomed crop if a signal/distant token was already decoded right beside this cluster
+                        if any(
+                            abs(tx - gx) <= 24.0 and abs(ty - gy) <= 18.0 and re.match(r'^(?:S|SH|ID|D)\d+|^\d+(?:ID|D)$', tt, re.IGNORECASE)
+                            for (tx, ty, tt) in seen_ocr_pts
+                        ):
+                            continue
                         gy_top = page_h - gy
                         pad_pt = max(28.0, max(c["r"] for c in grp) * 7.0)
                         cx0 = max(0, int((gx - pad_pt) * r_scale))
@@ -1566,8 +1851,20 @@ def process_pdf(pdf_path, page_num=1):
                         up_scale = 3.0
                         sub_up = cv2.resize(sub_gray, None, fx=up_scale, fy=up_scale, interpolation=cv2.INTER_CUBIC)
                         _, sub_bin = cv2.threshold(sub_up, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                        sub_pil = Image.fromarray(sub_bin)
-                        sub_ocr = ocr_image_data_primary(sub_pil, tess_cfg='--psm 11')
+                        crop_jobs.append((cx0, cy0, up_scale, Image.fromarray(sub_bin)))
+
+                    if crop_jobs:
+                        allow_crop_tess = (_rapid_ocr is None)
+                        c_workers = max(1, min(_OCR_WORKERS, len(crop_jobs)))
+                        if c_workers > 1:
+                            with ThreadPoolExecutor(max_workers=c_workers) as ex:
+                                crop_ocrs = list(ex.map(lambda job: ocr_image_data_primary(job[3], tess_cfg='--psm 11', allow_tess=allow_crop_tess), crop_jobs))
+                        else:
+                            crop_ocrs = [ocr_image_data_primary(crop_jobs[0][3], tess_cfg='--psm 11', allow_tess=allow_crop_tess)]
+                    else:
+                        crop_ocrs = []
+
+                    for (cx0, cy0, up_scale, _sub_pil), sub_ocr in zip(crop_jobs, crop_ocrs):
                         for si, raw_sw in enumerate(sub_ocr['text']):
                             s_conf = int(sub_ocr['conf'][si])
                             if s_conf < 30:
@@ -1617,12 +1914,25 @@ def process_pdf(pdf_path, page_num=1):
     else:
         ink_min_x, ink_min_y, ink_max_x, ink_max_y = 0.0, 0.0, output_w, output_h
 
+    pdf_meta = {}
+    if not is_toc:
+        try:
+            pdf_meta = get_pdf_metadata(
+                pdf_path,
+                page_num,
+                doc_in=doc,
+                scanned_pil_in=scanned_full_pil if ('scanned_full_pil' in locals()) else None,
+            )
+        except Exception as meta_ex:
+            sys.stderr.write(f"[pdfOcrWorker inline metadata warning] {meta_ex}\n")
+
     result = {
         "textCount": len(text_annotations),
         "vectorPathCount": vector_path_count,
         "isToc": is_toc,
         "tocMetadata": toc_meta,
         "tocTables": toc_tables,
+        "pdfMetadata": pdf_meta,
         "bounds": {
             "pageNumber": page_idx + 1,
             "pageWidth": output_w,
@@ -1668,8 +1978,9 @@ def process_pdf(pdf_path, page_num=1):
     }
     return result
 
-def get_pdf_bounds(pdf_path, page_num=1):
-    doc = pymupdf.open(pdf_path)
+def get_pdf_bounds(pdf_path, page_num=1, doc_in=None):
+    owns_doc = doc_in is None
+    doc = pymupdf.open(pdf_path) if owns_doc else doc_in
     page_idx = max(0, min(page_num - 1, len(doc) - 1))
     page = doc[page_idx]
     pw = float(page.rect.width)
@@ -1726,6 +2037,9 @@ def get_pdf_bounds(pdf_path, page_num=1):
         urx = min(pw, urx + pad_x)
         ury = min(ph, ury + pad_y)
 
+    if owns_doc:
+        doc.close()
+
     return {
         'pageNumber': page_idx + 1,
         'pageWidth': round(pw, 2),
@@ -1736,9 +2050,10 @@ def get_pdf_bounds(pdf_path, page_num=1):
         'ury': round(ury, 2),
     }
 
-def get_pdf_metadata(pdf_path, page_num=1):
-    bounds = get_pdf_bounds(pdf_path, page_num)
-    doc = pymupdf.open(pdf_path)
+def get_pdf_metadata(pdf_path, page_num=1, doc_in=None, scanned_pil_in=None):
+    owns_doc = doc_in is None
+    doc = pymupdf.open(pdf_path) if owns_doc else doc_in
+    bounds = get_pdf_bounds(pdf_path, page_num, doc_in=doc)
     page_idx = max(0, min(page_num - 1, len(doc) - 1))
     page = doc[page_idx]
     rect = page.rect
@@ -1774,17 +2089,35 @@ def get_pdf_metadata(pdf_path, page_num=1):
         (r_bot_l, safe_scale(r_bot_l.width, r_bot_l.height, 2400.0), False),
         (r_bot_r, safe_scale(r_bot_r.width, r_bot_r.height, 2400.0), False),
     ]
+    allow_meta_tess = (_rapid_ocr is None)
     for clip, scale, is_hdr in crops:
         try:
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip)
-            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            ocr_txt = ocr_image_string_primary(img)
+            if scanned_pil_in is not None and pw > 0 and ph > 0:
+                sx_p = scanned_pil_in.width / pw
+                sy_p = scanned_pil_in.height / ph
+                px0 = max(0, int(clip.x0 * sx_p))
+                py0 = max(0, int(clip.y0 * sy_p))
+                px1 = min(scanned_pil_in.width, int(math.ceil(clip.x1 * sx_p)))
+                py1 = min(scanned_pil_in.height, int(math.ceil(clip.y1 * sy_p)))
+                if px1 - px0 < 16 or py1 - py0 < 16:
+                    continue
+                img = scanned_pil_in.crop((px0, py0, px1, py1)).convert("RGB")
+                max_side = 1800 if is_hdr else 1400
+                if max(img.width, img.height) > max_side:
+                    img.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
+            else:
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip)
+                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            ocr_txt = ocr_image_string_primary(img, allow_tess=allow_meta_tess)
             if ocr_txt.strip():
                 texts.append(ocr_txt)
                 if is_hdr:
                     header_texts.append(ocr_txt)
         except Exception as raster_ex:
             sys.stderr.write(f"[pdfOcrWorker rasterVector warning] {raster_ex}\n")
+
+    if owns_doc:
+        doc.close()
 
     full_text = "\n".join(texts)
     header_text = "\n".join(header_texts)
